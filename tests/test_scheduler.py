@@ -149,3 +149,175 @@ def test_huge_integer_request_fails_on_capacity():
     # math.isfinite() would raise OverflowError on an int beyond float range.
     with pytest.raises(AllocationError, match="predictor 'a'"):
         allocate({"a": 10**400}, inventory(1))
+
+
+def inventory_at(*indices):
+    # A fake inventory with the given NVML indices, in the given order, as on a
+    # host whose CUDA_VISIBLE_DEVICES hides some GPUs.
+    return GPUInventory(
+        devices=tuple(
+            GPUDevice(
+                index=index,
+                uuid=f"GPU-{index}",
+                name="NVIDIA A100",
+                total_memory=80 * GB,
+            )
+            for index in indices
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "strategy, gpus, requests, expected",
+    [
+        pytest.param(
+            PACK,
+            inventory(2),
+            {"a": 0.5, "b": 0.5},
+            {"a": (0,), "b": (0,)},
+            id="pack-shares-a-device",
+        ),
+        pytest.param(
+            SPREAD,
+            inventory(2),
+            {"a": 0.5, "b": 0.5},
+            {"a": (0,), "b": (1,)},
+            id="spread-splits-the-same-requests",
+        ),
+        pytest.param(
+            SPREAD,
+            inventory(3),
+            {"a": 0.5, "b": 0.5, "c": 0.5},
+            {"a": (0,), "b": (1,), "c": (2,)},
+            id="spread-one-per-device",
+        ),
+        pytest.param(
+            PACK,
+            inventory(2),
+            {"a": 0.5, "b": 0.5, "c": 0.5},
+            {"a": (0,), "b": (0,), "c": (1,)},
+            id="pack-ties-keep-declaration-order",
+        ),
+        pytest.param(
+            SPREAD,
+            inventory(4),
+            {"a": 0.5, "big": 2, "b": 0.5},
+            {"a": (2,), "big": (0, 1), "b": (3,)},
+            id="spread-with-whole-request",
+        ),
+        pytest.param(
+            PACK,
+            inventory(4),
+            {"a": 0.5, "big": 2, "b": 0.5},
+            {"a": (2,), "big": (0, 1), "b": (2,)},
+            id="pack-with-whole-request",
+        ),
+        pytest.param(
+            PACK,
+            inventory(3),
+            {"a": 2.0, "b": 1.0},
+            {"a": (0, 1), "b": (2,)},
+            id="whole-number-floats",
+        ),
+        pytest.param(
+            SPREAD,
+            inventory(3),
+            {"a": 2.0, "b": 1.0},
+            {"a": (0, 1), "b": (2,)},
+            id="whole-number-floats-spread",
+        ),
+        pytest.param(
+            PACK,
+            inventory(4),
+            {"one": 1, "three": 3},
+            {"one": (3,), "three": (0, 1, 2)},
+            id="larger-whole-request-first",
+        ),
+        pytest.param(
+            SPREAD,
+            inventory(4),
+            {"a": 4},
+            {"a": (0, 1, 2, 3)},
+            id="whole-request-takes-every-device",
+        ),
+        pytest.param(
+            PACK,
+            inventory_at(5, 2),
+            {"a": 1, "b": 0.5},
+            {"a": (2,), "b": (5,)},
+            id="non-contiguous-unsorted-indices",
+        ),
+    ],
+)
+def test_placement(strategy, gpus, requests, expected):
+    placements = allocate(requests, gpus, strategy)
+    assert devices_of(placements) == expected
+    assert_within_capacity(requests, placements)
+
+
+@pytest.mark.parametrize("strategy", [PACK, SPREAD])
+@pytest.mark.parametrize(
+    "gpus, requests, report",
+    [
+        pytest.param(
+            inventory(2),
+            {"a": 3},
+            "Unable to place predictor 'a': it requests 3 whole GPU(s) and only 2 "
+            "device(s) are entirely free.\n"
+            "Requested: 3 GPU in total (a=3)\n"
+            "Available: 2 GPU(s): GPU 0 (NVIDIA A100, 80GB): 1 free; "
+            "GPU 1 (NVIDIA A100, 80GB): 1 free",
+            id="whole-request-beyond-device-count",
+        ),
+        pytest.param(
+            inventory(2),
+            {"a": 3.0},
+            "Unable to place predictor 'a': it requests 3 whole GPU(s) and only 2 "
+            "device(s) are entirely free.\n"
+            "Requested: 3 GPU in total (a=3)\n"
+            "Available: 2 GPU(s): GPU 0 (NVIDIA A100, 80GB): 1 free; "
+            "GPU 1 (NVIDIA A100, 80GB): 1 free",
+            id="whole-number-float-beyond-device-count",
+        ),
+        pytest.param(
+            inventory(2),
+            {"a": 0.6, "b": 0.6, "c": 0.6},
+            "Unable to place predictor 'c': it requests 0.6 GPU and no device has "
+            "that much free.\n"
+            "Requested: 1.8 GPU in total (a=0.6, b=0.6, c=0.6)\n"
+            "Available: 2 GPU(s): GPU 0 (NVIDIA A100, 80GB): 0.4 free; "
+            "GPU 1 (NVIDIA A100, 80GB): 0.4 free",
+            id="fraction-fits-no-device",
+        ),
+    ],
+)
+def test_overflow(strategy, gpus, requests, report):
+    with pytest.raises(AllocationError) as error:
+        allocate(requests, gpus, strategy)
+    assert str(error.value) == report
+
+
+@pytest.mark.parametrize("strategy", [PACK, SPREAD])
+@pytest.mark.parametrize(
+    "requests, requested",
+    [
+        pytest.param({}, None, id="no-predictor"),
+        pytest.param({"a": 0}, None, id="no-gpu-request"),
+        pytest.param({"a": 1}, "Requested: 1 GPU in total (a=1)", id="one-whole"),
+        pytest.param({"a": 2.0}, "Requested: 2 GPU in total (a=2)", id="float-whole"),
+        pytest.param(
+            {"a": 0.25, "b": 0},
+            "Requested: 0.25 GPU in total (a=0.25)",
+            id="fraction-next-to-a-zero",
+        ),
+    ],
+)
+def test_cpu_only(strategy, requests, requested):
+    if requested is None:
+        assert allocate(requests, GPUInventory(), strategy) == {}
+        return
+    with pytest.raises(AllocationError) as error:
+        allocate(requests, GPUInventory(), strategy)
+    message = str(error.value)
+    assert requested in message
+    assert "Available: no GPU visible" in message
