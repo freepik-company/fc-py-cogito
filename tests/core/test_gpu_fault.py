@@ -21,10 +21,12 @@ from cogito.core.exceptions import (
 from cogito.core.worker import (
     GPU_FAULT_EXIT_CODE,
     RestartPolicy,
+    SupervisedWorker,
     WorkerSpec,
     WorkerSupervisor,
     _FaultEpisode,
     _GPUFaultCoordinator,
+    spawn_worker,
 )
 
 # A stand-in for torch inside the worker, whose CUDA context a fault breaks: as
@@ -34,16 +36,18 @@ FAKE_TORCH = textwrap.dedent(
     import types
 
     FAULT = "CUDA error: an illegal memory access was encountered"
-    state = {"faulted": False}
+    # The device whose context a fault broke; device 0 is the current one.
+    state = {"faulted": None}
 
 
-    def _synchronize():
-        if state["faulted"]:
+    def _synchronize(device=None):
+        if state["faulted"] == (0 if device is None else device):
             raise RuntimeError(FAULT)
 
 
     cuda = types.SimpleNamespace(
         is_initialized=lambda: True,
+        device_count=lambda: 2,
         synchronize=_synchronize,
     )
     """
@@ -57,15 +61,42 @@ FAULTY_PREDICTOR = textwrap.dedent(
     import torch
 
 
+    HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+    def _flag(name):
+        return os.path.join(HERE, name)
+
+
+    def _wait_while(name):
+        while os.path.exists(_flag(name)):
+            time.sleep(0.02)
+
+
     class Predictor:
         def setup(self):
-            pass
+            # A slow start, held for as long as the "slow-setup" flag exists.
+            if os.path.exists(_flag("slow-setup")):
+                open(_flag(f"setup-started-{os.getpid()}"), "w").close()
+                _wait_while("slow-setup")
 
         def predict(
-            self, fault=False, message=None, oom=False, exit_code=None, block=0.0
+            self,
+            fault=False,
+            fault_device=0,
+            message=None,
+            oom=False,
+            exit_code=None,
+            block=0.0,
+            started=None,
+            hold=None,
         ):
+            if started is not None:
+                open(_flag(started), "w").close()
+            if hold is not None:
+                _wait_while(hold)
             if fault:
-                torch.state["faulted"] = True
+                torch.state["faulted"] = fault_device
                 raise RuntimeError(torch.FAULT)
             if message is not None:
                 # E.g. a request input echoed in an exception: the GPU is fine.
@@ -87,6 +118,19 @@ def no_mps_daemon(tmp_path_factory, monkeypatch):
     # mps is set on every spec; keep a daemon on the test host out of the rest.
     monkeypatch.setenv(
         "CUDA_MPS_PIPE_DIRECTORY", str(tmp_path_factory.mktemp("no-mps"))
+    )
+    # Nor its GPUs: the workers' GPUs stay as the tests write them.
+    monkeypatch.setattr(worker_module, "gpu_uuids", lambda: {})
+
+
+def one_fault_on_gpu_0(faults):
+    """
+    The response and the exit of the worker that hit the fault race to report it:
+    either reports it, once.
+    """
+    return len(faults) == 1 and faults[0] in (
+        (["0"], "cuda_error"),
+        (["0"], "worker_exit"),
     )
 
 
@@ -168,7 +212,6 @@ def test_a_cuda_fault_restarts_every_mps_worker_on_its_gpu(supervisors, faults):
         await asyncio.sleep(0.5)
         with pytest.raises(GPUFaultError):
             await supervisor["a"].predict({"fault": True}, timeout=30.0)
-        assert not supervisor.is_ready()
         with pytest.raises(WorkerUnavailableError) as error:
             await asyncio.wait_for(neighbour, timeout=10.0)
         return error.value
@@ -185,7 +228,7 @@ def test_a_cuda_fault_restarts_every_mps_worker_on_its_gpu(supervisors, faults):
     assert supervisor["c"].restarts == 0
     assert supervisor["a"].restarts == 1 and supervisor["b"].restarts == 1
     # Once, though the worker also exits with GPU_FAULT_EXIT_CODE and both die.
-    assert faults == [(["0"], "cuda_error")]
+    assert one_fault_on_gpu_0(faults), faults
     assert asyncio.run(supervisor["b"].predict({}, timeout=30.0)) == supervisor["b"].pid
 
 
@@ -213,19 +256,150 @@ def test_requests_fail_at_once_during_a_gpu_fault_restart(supervisors, faults):
     assert not supervisor.is_ready()
 
 
-def test_an_exit_after_a_gpu_fault_restarts_the_gpu(supervisors, faults):
+def test_a_gpu_fault_nobody_waits_for_still_restarts_the_gpu(
+    supervisors, faults, tmp_path
+):
+    supervisor = supervisors(GROUPS)
+    before = pids(supervisor)
+    process = supervisor["a"]._worker.process
+    (tmp_path / "hold").touch()
+
+    async def run():
+        request = asyncio.ensure_future(
+            supervisor["a"].predict(
+                {"fault": True, "started": "started", "hold": "hold"}, timeout=60.0
+            )
+        )
+        await asyncio.get_running_loop().run_in_executor(
+            None, wait_until, (tmp_path / "started").exists
+        )
+        # The caller gives up while the request runs: its response is dropped.
+        request.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await request
+
+    asyncio.run(run())
+    (tmp_path / "hold").unlink()
+
+    wait_until(lambda: restarted(supervisor, ["a", "b"], before))
+    wait_until(supervisor.is_ready)
+    # The worker exited on its own, from a request thread.
+    assert process.exitcode == GPU_FAULT_EXIT_CODE
+    assert supervisor["c"].pid == before["c"]
+    assert faults == [(["0"], "worker_exit")]
+
+
+def test_an_exit_code_alone_is_a_plain_crash(supervisors, faults):
     supervisor = supervisors(GROUPS)
     before = pids(supervisor)
 
-    with pytest.raises(WorkerUnavailableError):
+    with pytest.raises(WorkerUnavailableError) as error:
         asyncio.run(
             supervisor["a"].predict({"exit_code": GPU_FAULT_EXIT_CODE}, timeout=30.0)
         )
 
+    assert not isinstance(error.value, GPUFaultError)
+    wait_until(lambda: restarted(supervisor, ["a"], before))
+    assert supervisor["b"].pid == before["b"]
+    assert supervisor["b"].restarts == 0
+    assert faults == []
+
+
+def test_a_gpu_fault_fails_the_other_requests_of_its_worker_as_such(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "cogito_faulty_predictor.py").write_text(FAULTY_PREDICTOR)
+    (tmp_path / "torch.py").write_text(FAKE_TORCH)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    (tmp_path / "hold").touch()
+    spec = WorkerSpec(
+        name="alone",
+        class_path="cogito_faulty_predictor:Predictor",
+        concurrency=2,
+    )
+    worker = spawn_worker(spec, start_timeout=60.0)
+    try:
+
+        async def run():
+            other = asyncio.ensure_future(
+                worker.predict({"started": "started", "hold": "hold"}, timeout=60.0)
+            )
+            await asyncio.get_running_loop().run_in_executor(
+                None, wait_until, (tmp_path / "started").exists
+            )
+            with pytest.raises(GPUFaultError):
+                await worker.predict({"fault": True}, timeout=60.0)
+            with pytest.raises(GPUFaultError) as error:
+                await asyncio.wait_for(other, timeout=30.0)
+            return error.value
+
+        error = asyncio.run(run())
+        assert "illegal memory access" not in str(error)
+        wait_until(lambda: not worker.process.is_alive())
+        assert worker.process.exitcode == GPU_FAULT_EXIT_CODE
+        assert worker.gpu_fault_reported
+    finally:
+        (tmp_path / "hold").unlink()
+        worker.stop(timeout=5.0)
+
+
+def test_a_fault_on_a_device_that_is_not_the_current_one_restarts_the_gpu(
+    supervisors, faults
+):
+    supervisor = supervisors(GROUPS)
+    before = pids(supervisor)
+
+    with pytest.raises(GPUFaultError):
+        asyncio.run(
+            supervisor["a"].predict({"fault": True, "fault_device": 1}, timeout=30.0)
+        )
+
+    wait_until(lambda: restarted(supervisor, ["a", "b"], before))
+    assert one_fault_on_gpu_0(faults), faults
+
+
+def test_a_gpu_fault_aborts_a_neighbour_that_is_still_starting(
+    supervisors, faults, tmp_path
+):
+    supervisor = supervisors({"a": "0", "b": "0"})
+    before = pids(supervisor)
+    (tmp_path / "slow-setup").touch()
+    try:
+        # b crashes, and its restart hangs in setup().
+        with pytest.raises(WorkerUnavailableError):
+            asyncio.run(supervisor["b"].predict({"exit_code": 1}, timeout=30.0))
+        wait_until(lambda: list(tmp_path.glob("setup-started-*")))
+
+        with pytest.raises(GPUFaultError):
+            asyncio.run(supervisor["a"].predict({"fault": True}, timeout=30.0))
+
+        # Well before the 60s start_timeout: b's start was abandoned, not waited for.
+        # a starts again with the slow setup too, so its new process is the sign.
+        wait_until(
+            lambda: len(list(tmp_path.glob("setup-started-*"))) >= 3, timeout=30.0
+        )
+    finally:
+        (tmp_path / "slow-setup").unlink()
     wait_until(lambda: restarted(supervisor, ["a", "b"], before))
     wait_until(supervisor.is_ready)
+    assert one_fault_on_gpu_0(faults), faults
+
+
+def test_after_an_nvml_report_every_worker_follows_the_restart_policy(
+    supervisors, faults
+):
+    supervisor = supervisors(
+        GROUPS,
+        policy=RestartPolicy(initial_delay=0.01, max_delay=0.05, max_restarts=0),
+    )
+    before = pids(supervisor)
+
+    supervisor._coordinator.report_device(0, "GPU-aaaa-0000", 79)
+
+    # Nobody hit the fault: no worker restarts for free, so a GPU that keeps
+    # failing ends up given up on.
+    wait_until(lambda: supervisor["a"]._gave_up and supervisor["b"]._gave_up)
     assert supervisor["c"].pid == before["c"]
-    assert faults == [(["0"], "worker_exit")]
 
 
 def test_an_nvml_xid_error_restarts_the_mps_workers_on_its_gpu(supervisors, faults):
@@ -263,7 +437,7 @@ def test_without_mps_a_cuda_fault_restarts_only_its_worker(supervisors, faults):
     wait_until(supervisor.is_ready)
     assert supervisor["b"].pid == before["b"]
     assert supervisor["b"].restarts == 0
-    assert faults == [(["0"], "cuda_error")]
+    assert one_fault_on_gpu_0(faults), faults
 
 
 def test_a_message_naming_a_cuda_fault_does_not_restart_the_gpu(supervisors, faults):
@@ -331,12 +505,15 @@ class FakeMember:
     def __init__(self, name, devices, mps=True):
         self.spec = type("Spec", (), {"name": name})()
         self.devices = frozenset(devices) if devices is not None else None
+        self.gpus = self.devices
         self.mps = mps
         self.stopping = False
         self.faulted = []
+        self.episodes = []
 
     def fault(self, episode, detail):
         self.faulted.append(detail)
+        self.episodes.append(episode)
         return True
 
 
@@ -436,3 +613,203 @@ def test_a_fault_reaches_every_mps_worker_sharing_a_gpu_with_its_origin(faults):
     assert isinstance(episode, _FaultEpisode)
     assert episode.members == {origin, on_one, everywhere}
     assert faults == [(["0", "1"], "cuda_error")]
+
+
+def test_faults_on_two_gpus_a_worker_shares_wait_for_each_other(faults):
+    a, b, c = (
+        FakeMember("a", ["0"]),
+        FakeMember("b", ["0", "1"]),
+        FakeMember("c", ["1"]),
+    )
+    coordinator = _GPUFaultCoordinator([a, b, c])
+    coordinator.report_device(0, "GPU-aaaa-0000", 79)
+    coordinator.report_device(1, "GPU-bbbb-1111", 79)
+
+    (episode,) = coordinator._episodes
+    assert episode.members == {a, b, c}
+    assert len(c.faulted) == 1 and len(b.faulted) == 1
+    released = threading.Event()
+
+    def recover_c():
+        coordinator.wait_all_down(c.episodes[0], c)
+        released.set()
+
+    threading.Thread(target=recover_c, daemon=True).start()
+    # a joined through its first episode, merged since.
+    threading.Thread(
+        target=coordinator.wait_all_down, args=(a.episodes[0], a), daemon=True
+    ).start()
+    # Not while b, a client of GPU 1 too, is still up.
+    assert not released.wait(0.3)
+
+    assert coordinator.wait_all_down(b.episodes[0], b) is episode
+    assert released.wait(5.0)
+    assert not coordinator.busy()
+
+
+def _supervised(monkeypatch, devices="0", gpus=None, **env):
+    monkeypatch.setattr(worker_module, "gpu_uuids", lambda: dict(gpus or {}))
+    return SupervisedWorker(
+        WorkerSpec(
+            name="w",
+            class_path="unused:Predictor",
+            cuda_visible_devices=devices,
+            mps=True,
+            env=env,
+        )
+    )
+
+
+HOST = {0: "GPU-aaaa-0000", 1: "GPU-bbbb-1111"}
+
+
+@pytest.mark.parametrize(
+    "devices, env, gpus",
+    [
+        ("1", {}, {"GPU-bbbb-1111"}),
+        ("0,GPU-bbbb", {}, {"GPU-aaaa-0000", "GPU-bbbb-1111"}),
+        # Unknown: taken to see every GPU.
+        ("MIG-1234", {}, None),
+        ("GPU-b", {"CUDA_DEVICE_ORDER": "PCI_BUS_ID"}, {"GPU-bbbb-1111"}),
+        ("1", {"CUDA_DEVICE_ORDER": "FASTEST_FIRST"}, None),
+        ("7", {}, None),
+    ],
+)
+def test_worker_gpus_are_named_by_nvml_uuid(monkeypatch, devices, env, gpus):
+    worker = _supervised(monkeypatch, devices, HOST, **env)
+
+    assert worker.gpus == (frozenset(gpus) if gpus is not None else None)
+
+
+def test_worker_gpus_stay_as_written_without_nvml(monkeypatch):
+    assert _supervised(monkeypatch, "0").gpus == frozenset({"0"})
+
+
+def test_an_index_and_a_uuid_share_a_gpu_when_nvml_cannot_tell(faults):
+    by_index, by_uuid = FakeMember("by-index", ["0"]), FakeMember("by-uuid", ["GPU-a"])
+    coordinator = _GPUFaultCoordinator([by_index, by_uuid])
+
+    coordinator.report_worker(by_index, "cuda_error", "illegal memory access")
+
+    assert by_uuid.faulted
+
+
+def test_an_xid_error_finds_a_worker_named_by_index_through_its_uuid(
+    monkeypatch, faults
+):
+    worker = _supervised(monkeypatch, "1", HOST)
+    member = FakeMember("member", None)
+    member.gpus = worker.gpus
+    coordinator = _GPUFaultCoordinator([member])
+
+    coordinator.report_device(0, "GPU-aaaa-0000", 79)
+    assert not member.faulted
+    coordinator.report_device(1, "GPU-bbbb-1111", 79)
+    assert member.faulted
+
+
+def test_a_new_fault_finds_a_worker_whose_last_fault_is_over(monkeypatch):
+    worker = _supervised(monkeypatch)
+    worker._monitor = threading.Thread()
+    over, ongoing = _FaultEpisode([worker], None), _FaultEpisode([worker], None)
+    over.closed = True
+
+    worker._fault = ongoing
+    assert not worker.fault(_FaultEpisode([worker], None), "again")
+    worker._fault = over
+    assert worker.fault(ongoing, "new fault")
+    assert worker._fault is ongoing
+
+
+def test_recovery_waits_for_a_fault_that_came_once_the_last_one_was_over(
+    monkeypatch,
+):
+    worker = _supervised(monkeypatch)
+    coordinator = _GPUFaultCoordinator([worker])
+    worker._coordinator = coordinator
+    over = _FaultEpisode([worker], None)
+    coordinator._episodes.append(over)
+    worker._fault = _FaultEpisode([worker], None)
+
+    assert worker._recover(over, 0) == (None, 0)
+    assert over.closed
+
+
+def test_a_monitor_that_exited_takes_no_fault(monkeypatch):
+    worker = _supervised(monkeypatch)
+    worker._monitor = threading.Thread()
+    worker._monitor_exited = True
+
+    assert not worker.fault(_FaultEpisode([worker], None), "late fault")
+    assert worker._fault is None
+
+
+def test_a_report_tying_two_restarting_episodes_merges_them(faults):
+    a, b = FakeMember("a", ["0"]), FakeMember("b", ["0", "2"])
+    c, d = FakeMember("c", ["1", "2"]), FakeMember("d", ["1"])
+    coordinator = _GPUFaultCoordinator([a, b, c, d])
+    coordinator.report_device(0, "GPU-aaaa-0000", 79)
+    coordinator.report_device(1, "GPU-bbbb-1111", 79)
+    assert len(coordinator._episodes) == 2
+
+    # Every worker on GPU 2 is restarting already, in two separate episodes.
+    coordinator.report_device(2, "GPU-cccc-2222", 79)
+
+    (episode,) = coordinator._episodes
+    assert episode.members == {a, b, c, d}
+    released = threading.Event()
+
+    def recover_b():
+        coordinator.wait_all_down(b.episodes[0], b)
+        released.set()
+
+    threading.Thread(target=recover_b, daemon=True).start()
+    coordinator.leave(a)
+    # Not while c, a client of GPU 2 too, is still up.
+    assert not released.wait(0.3)
+    coordinator.leave(c)
+    coordinator.leave(d)
+    assert released.wait(5.0)
+
+
+def test_an_interrupted_start_terminates_its_worker_once(tmp_path, monkeypatch):
+    (tmp_path / "cogito_faulty_predictor.py").write_text(FAULTY_PREDICTOR)
+    (tmp_path / "torch.py").write_text(FAKE_TORCH)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    terminated = []
+    real_terminate = worker_module.PredictorWorker.terminate
+
+    def terminate(self, timeout=10.0):
+        terminated.append(self)
+        real_terminate(self, timeout)
+
+    monkeypatch.setattr(worker_module.PredictorWorker, "terminate", terminate)
+    worker = SupervisedWorker(
+        WorkerSpec(name="alone", class_path="cogito_faulty_predictor:Predictor"),
+        start_timeout=60.0,
+    )
+    watching = threading.Event()
+    real_watch = worker._watch
+
+    def watch(predictor_worker):
+        watching.set()
+        real_watch(predictor_worker)
+
+    worker._watch = watch
+    real_start = threading.Thread.start
+
+    def start(thread):
+        real_start(thread)
+        if thread.name.startswith("cogito-supervisor-"):
+            # Once the monitor watches the worker: it then sees the stop too.
+            assert watching.wait(30.0)
+            raise KeyboardInterrupt()
+
+    with monkeypatch.context() as patch:
+        patch.setattr(threading.Thread, "start", start)
+        with pytest.raises(KeyboardInterrupt):
+            worker.start()
+
+    # By start() alone: the monitor does not terminate a worker it did not kill.
+    assert len(terminated) == 1
+    worker.stop(timeout=5.0)

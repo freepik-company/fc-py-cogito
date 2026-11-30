@@ -47,7 +47,7 @@ import sys
 import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
-from typing import Callable, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 # Cap in bytes per visible device, read by apply_memory_limit() in the worker.
 GPU_MEMORY_LIMIT_ENV = "COGITO_GPU_MEMORY_LIMIT"
@@ -215,7 +215,8 @@ def cuda_context_faulted() -> bool:
     PyTorch when the predictor already uses CUDA with it.
 
     A fatal CUDA error is sticky: once a context hit one, every later CUDA call
-    fails with it, so torch.cuda.synchronize() fails with a fatal error too. A
+    fails with it, so torch.cuda.synchronize() on the device fails with a fatal
+    error too. A
     message that only mentions one (e.g. a request input echoed in an exception)
     leaves the context working. Without torch loaded or a CUDA context there is
     nothing to check and the answer is False. It never raises.
@@ -227,9 +228,17 @@ def cuda_context_faulted() -> bool:
         cuda = torch.cuda
         if not cuda.is_initialized():
             return False
-        cuda.synchronize()
+        devices = cuda.device_count()
     except BaseException as error:
         return is_fatal_gpu_error(error)
+    # Every visible device: synchronize() alone checks the current one, and a
+    # predictor using several may fault on another.
+    for device in range(devices):
+        try:
+            cuda.synchronize(device)
+        except BaseException as error:
+            if is_fatal_gpu_error(error):
+                return True
     return False
 
 
@@ -395,20 +404,36 @@ def gpu_inventory(cuda_visible_devices: Optional[str] = None) -> GPUInventory:
     """
     if cuda_visible_devices is None:
         cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    devices = _nvml_devices()
+    return GPUInventory(devices=_select_visible(devices, cuda_visible_devices))
+
+
+def gpu_uuids() -> Dict[int, str]:
+    """
+    The UUID of every GPU on the host, by NVML index; empty without NVML, as on a
+    CPU-only host. CUDA_VISIBLE_DEVICES does not filter it. It never raises.
+    """
+    return {device.index: device.uuid for device in _nvml_devices()}
+
+
+def _nvml_devices() -> List[GPUDevice]:
+    """
+    Every GPU NVML reads, in NVML index order; empty without NVML. It never raises.
+    """
     try:
         import pynvml
     except ImportError:
         _logger.debug("pynvml is not installed: no GPU inventory")
-        return GPUInventory()
+        return []
     except Exception:
         _logger.warning("Unable to import pynvml", exc_info=True)
-        return GPUInventory()
+        return []
 
     try:
         pynvml.nvmlInit()
     except Exception as error:
         _logger.info("NVML is not available, no GPU inventory: %s", error)
-        return GPUInventory()
+        return []
     try:
         devices = []
         for index in range(pynvml.nvmlDeviceGetCount()):
@@ -432,13 +457,13 @@ def gpu_inventory(cuda_visible_devices: Optional[str] = None) -> GPUInventory:
             devices.append(device)
     except Exception:
         _logger.warning("Unable to read the GPU inventory from NVML", exc_info=True)
-        return GPUInventory()
+        return []
     finally:
         try:
             pynvml.nvmlShutdown()
         except Exception:
             _logger.debug("nvmlShutdown failed", exc_info=True)
-    return GPUInventory(devices=_select_visible(devices, cuda_visible_devices))
+    return devices
 
 
 # How long GPUFaultWatcher waits for an NVML event before checking it was stopped.

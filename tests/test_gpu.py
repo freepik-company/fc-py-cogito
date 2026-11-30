@@ -21,6 +21,7 @@ from cogito.gpu import (
     format_active_thread_percentage,
     format_pinned_device_mem_limit,
     gpu_inventory,
+    gpu_uuids,
     is_cuda_out_of_memory,
     is_fatal_gpu_error,
     mps_running,
@@ -449,6 +450,19 @@ def test_gpu_inventory_reads_cuda_visible_devices_like_cuda(
     assert _indices(gpu_inventory(devices)) == expected
 
 
+def test_gpu_uuids_maps_every_nvml_index_whatever_is_visible(fake_nvml, monkeypatch):
+    fake_nvml()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+
+    assert gpu_uuids() == {0: "GPU-aaaa-0000", 1: "GPU-bbbb-1111", 2: "GPU-bbbc-2222"}
+
+
+def test_gpu_uuids_is_empty_without_nvml(fake_nvml):
+    fake_nvml(init_error=RuntimeError("NVML Shared Library Not Found"))
+
+    assert gpu_uuids() == {}
+
+
 def test_gpu_inventory_is_empty_without_pynvml(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     # A None entry makes "import pynvml" raise ImportError.
@@ -694,15 +708,26 @@ def test_gpu_fault_watcher_without_nvml_watches_nothing(event_nvml):
     assert not watcher.start()
 
 
-def _torch_with_cuda(monkeypatch, initialized=True, sync_error=None):
-    def synchronize():
-        if sync_error is not None:
+def _torch_with_cuda(
+    monkeypatch, initialized=True, sync_error=None, devices=1, faulted_device=0
+):
+    """A torch whose synchronize() fails with sync_error on faulted_device only;
+    device 0 is the current one."""
+    synchronized = []
+
+    def synchronize(device=None):
+        device = 0 if device is None else device
+        synchronized.append(device)
+        if sync_error is not None and device == faulted_device:
             raise sync_error
 
     cuda = types.SimpleNamespace(
-        is_initialized=lambda: initialized, synchronize=synchronize
+        is_initialized=lambda: initialized,
+        device_count=lambda: devices,
+        synchronize=synchronize,
     )
     monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    return synchronized
 
 
 def test_cuda_context_faulted_when_the_sticky_error_comes_back(monkeypatch):
@@ -711,6 +736,23 @@ def test_cuda_context_faulted_when_the_sticky_error_comes_back(monkeypatch):
         sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
     )
     assert cuda_context_faulted()
+
+
+def test_cuda_context_faulted_on_a_device_that_is_not_the_current_one(monkeypatch):
+    synchronized = _torch_with_cuda(
+        monkeypatch,
+        sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
+        devices=3,
+        faulted_device=2,
+    )
+    assert cuda_context_faulted()
+    assert synchronized == [0, 1, 2]
+
+
+def test_cuda_context_not_faulted_checks_every_device(monkeypatch):
+    synchronized = _torch_with_cuda(monkeypatch, devices=2)
+    assert not cuda_context_faulted()
+    assert synchronized == [0, 1]
 
 
 @pytest.mark.parametrize(
