@@ -125,8 +125,9 @@ def supervisor(tmp_path, monkeypatch):
     try:
         yield supervisor
     finally:
+        # Before stop(), which clears them: restarted workers have new pids.
+        pids += [worker.pid for worker in supervisor if worker.pid]
         supervisor.stop(timeout=5.0)
-    pids += [worker.pid for worker in supervisor if worker.pid]
     assert not any(pid_exists(pid) for pid in pids if pid)
     assert not multiprocessing.active_children()
 
