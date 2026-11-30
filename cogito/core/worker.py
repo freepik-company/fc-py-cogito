@@ -1478,12 +1478,21 @@ class _GPUFaultCoordinator:
         self._cond.notify_all()
 
     def wait_all_down(
-        self, episode: _FaultEpisode, member: "SupervisedWorker"
+        self,
+        episode: _FaultEpisode,
+        member: "SupervisedWorker",
+        timeout: Optional[float] = None,
     ) -> _FaultEpisode:
         """
         Mark member's worker as gone, wait until every member's is, and return the
-        episode it ended in (episode, or the one it was merged into)
+        episode it ended in (episode, or the one it was merged into).
+
+        After timeout seconds it stops waiting and logs the workers still up: a
+        process stuck in the driver after a fault may never exit, and the others
+        must not wait for it forever. The episode stays open (not ready) until it
+        does exit.
         """
+        deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
             while True:
                 episode = episode.current()
@@ -1491,7 +1500,25 @@ class _GPUFaultCoordinator:
                 self._cond.notify_all()
                 if episode.down >= episode.members or member.stopping:
                     break
-                self._cond.wait(_EXIT_CHECK_INTERVAL)
+                wait = _EXIT_CHECK_INTERVAL
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _logger.error(
+                            "GPU fault restart: workers on the GPU are still up, "
+                            "restarting without waiting for them",
+                            extra={
+                                "predictor": member.spec.name,
+                                "timeout": timeout,
+                                "waiting_for": sorted(
+                                    worker.spec.name
+                                    for worker in episode.members - episode.down
+                                ),
+                            },
+                        )
+                        break
+                    wait = min(wait, remaining)
+                self._cond.wait(wait)
             self._close_if_done(episode)
             return episode
 
@@ -1553,7 +1580,8 @@ class SupervisedWorker:
     or, with a WorkerSupervisor, a critical Xid error from NVML) the worker is
     restarted together with the workers that share its GPU through CUDA MPS, see
     _GPUFaultCoordinator. Only the worker that hit the fault backs off; the others
-    start again as soon as every worker on the GPU is gone.
+    start again as soon as every worker on the GPU is gone. After a fault only NVML
+    reported, nobody hit it: every worker backs off and counts against the policy.
     """
 
     def __init__(
@@ -1912,11 +1940,14 @@ class SupervisedWorker:
         others start at once and their restart is not counted against the policy.
         Returns as _restart does.
         """
-        episode = self._coordinator.wait_all_down(episode, self)
+        # As long as a start may take: past it, a worker that never exits must not
+        # hold the GPU's other workers down for good.
+        episode = self._coordinator.wait_all_down(episode, self, self.start_timeout)
         with self._lock:
             if self._stopping.is_set():
                 return _STOPPED, attempt
-            if self._fault is not None and not self._fault.current().closed:
+            pending = self._fault.current() if self._fault is not None else None
+            if pending is not None and pending is not episode and not pending.closed:
                 # Another fault came once this one was over: wait for it too.
                 return None, attempt
             self._fault = None

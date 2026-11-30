@@ -216,10 +216,9 @@ def cuda_context_faulted() -> bool:
 
     A fatal CUDA error is sticky: once a context hit one, every later CUDA call
     fails with it, so torch.cuda.synchronize() on the device fails with a fatal
-    error too. A
-    message that only mentions one (e.g. a request input echoed in an exception)
-    leaves the context working. Without torch loaded or a CUDA context there is
-    nothing to check and the answer is False. It never raises.
+    error too. A message that only mentions one (e.g. a request input echoed in an
+    exception) leaves the context working. Without torch loaded or a CUDA context
+    there is nothing to check and the answer is False. It never raises.
     """
     torch = sys.modules.get("torch")
     if torch is None:
@@ -228,18 +227,33 @@ def cuda_context_faulted() -> bool:
         cuda = torch.cuda
         if not cuda.is_initialized():
             return False
-        devices = cuda.device_count()
+        devices = _devices_in_use(torch)
     except BaseException as error:
         return is_fatal_gpu_error(error)
-    # Every visible device: synchronize() alone checks the current one, and a
-    # predictor using several may fault on another.
-    for device in range(devices):
+    for device in devices:
         try:
             cuda.synchronize(device)
         except BaseException as error:
             if is_fatal_gpu_error(error):
                 return True
     return False
+
+
+def _devices_in_use(torch) -> List[int]:
+    """
+    The devices this process has a CUDA context on: a predictor using several may
+    fault on one that is not the current one. synchronize() on any other would
+    create a context there (memory, and one more MPS client of that GPU).
+
+    torch._C._cuda_hasPrimaryContext is what torch.cuda uses itself to list them;
+    without it, only the current device is checked.
+    """
+    has_context = getattr(torch._C, "_cuda_hasPrimaryContext", None)
+    if has_context is None:
+        return [torch.cuda.current_device()]
+    return [
+        device for device in range(torch.cuda.device_count()) if has_context(device)
+    ]
 
 
 def describe_memory_cap(limit_bytes: Optional[int]) -> str:

@@ -709,14 +709,21 @@ def test_gpu_fault_watcher_without_nvml_watches_nothing(event_nvml):
 
 
 def _torch_with_cuda(
-    monkeypatch, initialized=True, sync_error=None, devices=1, faulted_device=0
+    monkeypatch,
+    initialized=True,
+    sync_error=None,
+    devices=1,
+    faulted_device=0,
+    contexts=None,
+    current=0,
 ):
-    """A torch whose synchronize() fails with sync_error on faulted_device only;
-    device 0 is the current one."""
+    """A torch whose synchronize() fails with sync_error on faulted_device only.
+    contexts lists the devices with a CUDA context (every one by default); None
+    for a torch without _cuda_hasPrimaryContext."""
     synchronized = []
 
     def synchronize(device=None):
-        device = 0 if device is None else device
+        device = current if device is None else device
         synchronized.append(device)
         if sync_error is not None and device == faulted_device:
             raise sync_error
@@ -724,9 +731,12 @@ def _torch_with_cuda(
     cuda = types.SimpleNamespace(
         is_initialized=lambda: initialized,
         device_count=lambda: devices,
+        current_device=lambda: current,
         synchronize=synchronize,
     )
-    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+    in_use = range(devices) if contexts is None else contexts
+    _C = types.SimpleNamespace(_cuda_hasPrimaryContext=lambda device: device in in_use)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, _C=_C))
     return synchronized
 
 
@@ -749,10 +759,31 @@ def test_cuda_context_faulted_on_a_device_that_is_not_the_current_one(monkeypatc
     assert synchronized == [0, 1, 2]
 
 
-def test_cuda_context_not_faulted_checks_every_device(monkeypatch):
+def test_cuda_context_not_faulted_checks_every_device_in_use(monkeypatch):
     synchronized = _torch_with_cuda(monkeypatch, devices=2)
     assert not cuda_context_faulted()
     assert synchronized == [0, 1]
+
+
+def test_cuda_context_faulted_creates_no_context_on_unused_devices(monkeypatch):
+    synchronized = _torch_with_cuda(
+        monkeypatch,
+        sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
+        devices=4,
+        faulted_device=3,
+        contexts=[1, 3],
+    )
+    assert cuda_context_faulted()
+    assert synchronized == [1, 3]
+
+
+def test_cuda_context_faulted_checks_the_current_device_without_the_context_api(
+    monkeypatch,
+):
+    synchronized = _torch_with_cuda(monkeypatch, devices=3, current=2)
+    del sys.modules["torch"]._C._cuda_hasPrimaryContext
+    assert not cuda_context_faulted()
+    assert synchronized == [2]
 
 
 @pytest.mark.parametrize(

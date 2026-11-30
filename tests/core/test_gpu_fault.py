@@ -48,8 +48,11 @@ FAKE_TORCH = textwrap.dedent(
     cuda = types.SimpleNamespace(
         is_initialized=lambda: True,
         device_count=lambda: 2,
+        current_device=lambda: 0,
         synchronize=_synchronize,
     )
+    # The predictor uses both devices.
+    _C = types.SimpleNamespace(_cuda_hasPrimaryContext=lambda device: True)
     """
 )
 
@@ -813,3 +816,25 @@ def test_an_interrupted_start_terminates_its_worker_once(tmp_path, monkeypatch):
     # By start() alone: the monitor does not terminate a worker it did not kill.
     assert len(terminated) == 1
     worker.stop(timeout=5.0)
+
+
+def test_a_worker_that_never_exits_does_not_hold_the_gpu_forever(faults, caplog):
+    first, stuck = FakeMember("first", ["0"]), FakeMember("stuck", ["0"])
+    coordinator = _GPUFaultCoordinator([first, stuck])
+    coordinator.report_device(0, "GPU-aaaa-0000", 79)
+    (episode,) = coordinator._episodes
+    released = threading.Event()
+
+    def recover_first():
+        coordinator.wait_all_down(episode, first, timeout=0.5)
+        released.set()
+
+    threading.Thread(target=recover_first, daemon=True).start()
+
+    assert released.wait(10.0)
+    (record,) = [r for r in caplog.records if "still up" in r.getMessage()]
+    assert record.waiting_for == ["stuck"]
+    # Not ready until the stuck worker is gone too.
+    assert coordinator.busy()
+    coordinator.wait_all_down(episode, stuck)
+    assert not coordinator.busy()
