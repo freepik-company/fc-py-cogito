@@ -836,5 +836,10 @@ def test_a_worker_that_never_exits_does_not_hold_the_gpu_forever(faults, caplog)
     assert record.waiting_for == ["stuck"]
     # Not ready until the stuck worker is gone too.
     assert coordinator.busy()
+    # Its own next fault is a new one, not this one seen again.
+    assert first not in episode.members
+    coordinator.report_worker(first, "cuda_error", "illegal memory access")
+    assert len(first.faulted) == 2
+    coordinator.leave(first)
     coordinator.wait_all_down(episode, stuck)
     assert not coordinator.busy()

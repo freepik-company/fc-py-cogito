@@ -1516,6 +1516,10 @@ class _GPUFaultCoordinator:
                                 ),
                             },
                         )
+                        # Restarting on its own now: a new fault of its own must not
+                        # be taken for this one.
+                        episode.members.discard(member)
+                        episode.down.discard(member)
                         break
                     wait = min(wait, remaining)
                 self._cond.wait(wait)
