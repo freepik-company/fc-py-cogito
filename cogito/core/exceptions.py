@@ -23,6 +23,15 @@ class ModelDownloadError(Exception):
         super().__init__(f"Unable to download model {model_path}: {error}")
 
 
+class WorkerModeRequiredError(ValueError):
+    def __init__(self):
+        super().__init__(
+            "This configuration needs worker mode (more than one predictor, or "
+            "GPU resources declared), which cogito does not run yet: only a "
+            "single predictor without GPU resources runs in process"
+        )
+
+
 class NoThreadsAvailableError(Exception):
     def __init__(self, class_name: str):
         super().__init__(f"No threads available for {class_name}")
@@ -102,6 +111,14 @@ class WorkerUnavailableError(Exception):
         super().__init__(f"Worker for predictor {predictor} is unavailable: {detail}")
         self.predictor = predictor
         self.detail = detail
+
+
+class AllocationError(Exception):
+    """
+    The GPU requests of the predictors do not fit the GPUs available.
+
+    The message is a report of what was requested and what was available.
+    """
 
 
 class GPUFaultError(WorkerUnavailableError):
