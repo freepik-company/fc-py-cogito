@@ -107,6 +107,13 @@ class Application:
 
         self._set_default_routes()
 
+        if not self.config.cogito.runs_in_process:
+            raise ValueError(
+                "This configuration needs worker mode (more than one predictor, or "
+                "GPU resources declared), which the server does not run yet: only a "
+                "single predictor without GPU resources runs in process"
+            )
+
         map_route_to_model: Dict[str, str] = {}
         self.map_model_to_instance: Dict[str, BasePredictor] = {}
 

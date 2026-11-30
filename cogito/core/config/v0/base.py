@@ -149,6 +149,15 @@ class CogitoConfig(BaseModel, ConfigInterface):
         return self.trainer
 
     @property
+    def runs_in_process(self) -> bool:
+        """
+        Whether the predictor runs in the server process, without workers.
+
+        v0 and v1 declare a single predictor and no GPU resources, so they always do.
+        """
+        return True
+
+    @property
     def get_route(self) -> str:
         return self.server.route
 

@@ -2,8 +2,12 @@ import asyncio
 import json
 import textwrap
 
+import pytest
+
+from cogito.core import worker
 from cogito.core.app import Application
 from cogito.core.config.file import ConfigFile
+from cogito.core.utils import create_routes_semaphores
 
 OOM_PREDICTOR = textwrap.dedent(
     """
@@ -82,3 +86,108 @@ def test_out_of_memory_in_a_route_is_answered_with_the_predictor_and_its_cap(
         "detail": "Predictor sdxl ran out of GPU memory (cap: 4096MB per device): "
         "CUDA out of memory. Tried to allocate 2.00 GiB"
     }
+
+
+ECHO_PREDICTOR = textwrap.dedent(
+    """
+    class Predictor:
+        def setup(self):
+            pass
+
+        def predict(self, value: int) -> int:
+            return value * 2
+    """
+)
+
+V2_CONFIG = textwrap.dedent(
+    """
+    config_version: 2
+    cogito:
+      trainer: train:Trainer
+      server:
+        name: Single
+        description: One predictor
+        version: 0.1.0
+        fastapi: {{host: 127.0.0.1, port: 8000}}
+        cache_dir: {cache_dir}
+        readiness_file: {cache_dir}/readiness.lock
+      predictors:
+        - name: echo
+          class: cogito_app_echo_predictor:Predictor
+          route: {{name: Echo, description: Echo twice, path: /v1/echo}}
+          threads: 3
+    {resources}
+    """
+)
+
+
+@pytest.fixture
+def no_workers(monkeypatch):
+    """Fail the test if anything starts a worker process."""
+
+    def fail(*args, **kwargs):
+        raise AssertionError("a worker was started for an in-process config")
+
+    monkeypatch.setattr(worker, "spawn_worker", fail)
+    monkeypatch.setattr(worker.WorkerSupervisor, "start", fail)
+
+
+@pytest.fixture
+def echo_predictor(tmp_path, monkeypatch):
+    (tmp_path / "cogito_app_echo_predictor.py").write_text(ECHO_PREDICTOR)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+
+def write_v2_config(tmp_path, resources: str = "") -> str:
+    config_path = tmp_path / "cogito.yaml"
+    config_path.write_text(
+        V2_CONFIG.format(
+            cache_dir=tmp_path, resources=textwrap.indent(resources, " " * 6)
+        )
+    )
+    return str(config_path)
+
+
+def test_v1_config_runs_in_process(tmp_path, echo_predictor, no_workers):
+    config = ConfigFile.default()
+    config.cogito.predictor = "cogito_app_echo_predictor:Predictor"
+    config.cogito.server.cache_dir = str(tmp_path)
+    config.cogito.server.readiness_file = str(tmp_path / "readiness.lock")
+    config_path = tmp_path / "cogito.yaml"
+    config.save_to_file(str(config_path))
+
+    application = Application(str(config_path))
+    status, body = asyncio.run(post(application.app, "/v1/predict", {"value": 2}))
+
+    assert status == 200
+    assert json.loads(body)["result"] == 4
+    assert list(application.map_model_to_instance) == [
+        "cogito_app_echo_predictor:Predictor"
+    ]
+
+
+def test_v2_single_predictor_runs_in_process_on_its_route(
+    tmp_path, echo_predictor, no_workers
+):
+    application = Application(write_v2_config(tmp_path))
+    status, body = asyncio.run(post(application.app, "/v1/echo", {"value": 3}))
+
+    assert status == 200
+    assert json.loads(body)["result"] == 6
+    semaphores = create_routes_semaphores(application.config, is_async=False)
+    assert semaphores["cogito_app_echo_predictor:Predictor"]._value == 3
+
+
+@pytest.mark.parametrize(
+    "resources",
+    [
+        "resources: {gpus: 1}",
+        "resources: {gpu_memory: 0.5}",
+        "resources: {gpu_compute: 50}",
+    ],
+)
+def test_v2_predictor_with_gpu_resources_is_not_run_in_process(
+    tmp_path, echo_predictor, no_workers, resources
+):
+    with pytest.raises(ValueError, match="needs worker mode"):
+        Application(write_v2_config(tmp_path, resources))
