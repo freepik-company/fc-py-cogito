@@ -102,3 +102,10 @@ class WorkerUnavailableError(Exception):
         super().__init__(f"Worker for predictor {predictor} is unavailable: {detail}")
         self.predictor = predictor
         self.detail = detail
+
+
+class GPUFaultError(WorkerUnavailableError):
+    """
+    A fatal GPU fault (illegal memory access, a lost MPS server...) took down the
+    worker: it is restarted together with the workers sharing its GPU.
+    """

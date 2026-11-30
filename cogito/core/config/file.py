@@ -128,7 +128,7 @@ class ConfigFile(BaseModel):
         return self
 
     def get_cogito_param(self, param_name: str) -> Any:
-        param_parts = param_name.split('.')
+        param_parts = param_name.split(".")
         current = self.cogito
         for part in param_parts:
             if not hasattr(current, part):

@@ -14,3 +14,8 @@ request_histogram = _meter.create_histogram(
 inference_duration_histogram = _meter.create_histogram(
     name="inference_duration_histogram", description="Inference duration", unit="ms"
 )
+gpu_faults = _meter.create_counter(
+    name="gpu_faults",
+    description="Fatal GPU faults detected, by device and by how they were detected",
+    unit="1",
+)
