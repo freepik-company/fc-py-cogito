@@ -129,7 +129,17 @@ def test_unknown_strategy():
         allocate({"a": 0.5}, inventory(1), "random")
 
 
-@pytest.mark.parametrize("gpus", [-1, 1.5, True])
+def test_report_keeps_exact_amounts():
+    with pytest.raises(AllocationError) as error:
+        allocate({"a": 0.5000001, "b": 0.5}, inventory(1))
+    message = str(error.value)
+    assert "Requested: 1.0000001 GPU in total (a=0.5000001, b=0.5)" in message
+    assert "GPU 0 (NVIDIA A100, 80GB): 0.4999999 free" in message
+
+
+@pytest.mark.parametrize(
+    "gpus", [-1, 1.5, True, float("nan"), float("inf"), float("-inf")]
+)
 def test_invalid_request(gpus):
     with pytest.raises(ValueError, match="gpus of predictor 'a'"):
         allocate({"a": gpus}, inventory(2))

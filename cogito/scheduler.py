@@ -28,7 +28,9 @@ When a request does not fit, allocate() raises AllocationError with a report of
 the requested and the available capacity.
 """
 
+import math
 from dataclasses import dataclass
+from decimal import Decimal, localcontext
 from fractions import Fraction
 from typing import Dict, List, Mapping, Tuple
 
@@ -62,12 +64,21 @@ class Placement:
 
 
 def _amount(value: Fraction) -> str:
-    return f"{float(value):g}"
+    # Exact: every amount is a sum of decimal requests, so a terminating decimal.
+    # Rounding could show a rejected request as equal to the free capacity.
+    with localcontext() as context:
+        context.prec = 60
+        exact = Decimal(value.numerator) / Decimal(value.denominator)
+    return format(exact.normalize(), "f")
 
 
 def _request(predictor: str, gpus: float) -> Fraction:
-    if isinstance(gpus, bool) or not isinstance(gpus, (int, float)):
-        raise ValueError(f"gpus of predictor {predictor!r} must be a number")
+    if (
+        isinstance(gpus, bool)
+        or not isinstance(gpus, (int, float))
+        or not math.isfinite(gpus)
+    ):
+        raise ValueError(f"gpus of predictor {predictor!r} must be a finite number")
     amount = Fraction(str(gpus))
     if amount < 0 or (amount > 1 and amount.denominator != 1):
         raise ValueError(
