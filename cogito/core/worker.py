@@ -53,6 +53,7 @@ from cogito.gpu import (
     MPS_PIPE_DIRECTORY_ENV,
     GPUFaultWatcher,
     apply_memory_limit,
+    cuda_context_faulted,
     describe_memory_cap,
     format_active_thread_percentage,
     format_pinned_device_mem_limit,
@@ -92,7 +93,8 @@ def _qualified_name(cls: type) -> str:
 BAD_REQUEST_ERROR_TYPE = _qualified_name(BadRequestError)
 # A CUDA out-of-memory error, whatever its class: see cogito.gpu.is_cuda_out_of_memory.
 OUT_OF_MEMORY_ERROR_TYPE = _qualified_name(PredictorOutOfMemoryError)
-# A fatal CUDA error, see cogito.gpu.is_fatal_gpu_error.
+# A fatal CUDA error that broke the worker's CUDA context, see
+# cogito.gpu.is_fatal_gpu_error and cogito.gpu.cuda_context_faulted.
 GPU_FAULT_ERROR_TYPE = _qualified_name(GPUFaultError)
 
 # Exit code of a worker that hit a fatal GPU fault: its CUDA context is unusable,
@@ -514,7 +516,9 @@ def _error_response(request_id: str, error: BaseException) -> Dict[str, Any]:
         error_type = BAD_REQUEST_ERROR_TYPE
     elif is_cuda_out_of_memory(error):
         error_type = OUT_OF_MEMORY_ERROR_TYPE
-    elif is_fatal_gpu_error(error):
+    elif is_fatal_gpu_error(error) and cuda_context_faulted():
+        # Confirmed on the context itself: a message alone, which may echo a
+        # request input, must not restart every worker on the GPU.
         error_type = GPU_FAULT_ERROR_TYPE
     else:
         error_type = _qualified_name(type(error))
@@ -1574,8 +1578,9 @@ class SupervisedWorker:
                 raise WorkerUnavailableError(self.spec.name, detail)
         try:
             return await worker.predict(inputs, timeout)
-        except GPUFaultError as e:
-            self._coordinator.report_worker(self, "cuda_error", e.detail)
+        except GPUFaultError:
+            # Not the error message: it goes to the requests of other workers.
+            self._coordinator.report_worker(self, "cuda_error", "fatal CUDA error")
             raise
 
     def fault(self, episode: _FaultEpisode, detail: str) -> bool:

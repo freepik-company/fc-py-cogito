@@ -27,7 +27,8 @@ is_cuda_out_of_memory() tells whether an exception is a CUDA out-of-memory error
 the worker can report it as such, naming the predictor and its cap.
 
 is_fatal_gpu_error() tells whether an exception is a fatal CUDA error, one that
-leaves the CUDA context unusable (and, under MPS, every client on the GPU), and
+leaves the CUDA context unusable (and, under MPS, every client on the GPU);
+cuda_context_faulted() confirms that the context really is broken, and
 GPUFaultWatcher reports the critical Xid errors NVML sees on each GPU.
 
 gpu_inventory() lists the GPUs this process may use (index, UUID, name, total
@@ -42,6 +43,7 @@ import logging
 import os
 import re
 import stat
+import sys
 import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
@@ -204,6 +206,30 @@ def is_fatal_gpu_error(error: BaseException) -> bool:
     for name, _code, text in _FATAL_CUDA_ERRORS:
         if name in message or ("cuda" in lowered and text.lower() in lowered):
             return True
+    return False
+
+
+def cuda_context_faulted() -> bool:
+    """
+    Whether this process's CUDA context is broken by a fatal error, checked through
+    PyTorch when the predictor already uses CUDA with it.
+
+    A fatal CUDA error is sticky: once a context hit one, every later CUDA call
+    fails with it, so torch.cuda.synchronize() fails with a fatal error too. A
+    message that only mentions one (e.g. a request input echoed in an exception)
+    leaves the context working. Without torch loaded or a CUDA context there is
+    nothing to check and the answer is False. It never raises.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return False
+    try:
+        cuda = torch.cuda
+        if not cuda.is_initialized():
+            return False
+        cuda.synchronize()
+    except BaseException as error:
+        return is_fatal_gpu_error(error)
     return False
 
 

@@ -16,6 +16,7 @@ from cogito.gpu import (
     GPUFaultWatcher,
     GPUInventory,
     apply_memory_limit,
+    cuda_context_faulted,
     describe_memory_cap,
     format_active_thread_percentage,
     format_pinned_device_mem_limit,
@@ -691,3 +692,41 @@ def test_gpu_fault_watcher_without_nvml_watches_nothing(event_nvml):
     event_nvml(init_error=RuntimeError("NVML Shared Library Not Found"))
     watcher = GPUFaultWatcher(lambda *fault: None)
     assert not watcher.start()
+
+
+def _torch_with_cuda(monkeypatch, initialized=True, sync_error=None):
+    def synchronize():
+        if sync_error is not None:
+            raise sync_error
+
+    cuda = types.SimpleNamespace(
+        is_initialized=lambda: initialized, synchronize=synchronize
+    )
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda))
+
+
+def test_cuda_context_faulted_when_the_sticky_error_comes_back(monkeypatch):
+    _torch_with_cuda(
+        monkeypatch,
+        sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
+    )
+    assert cuda_context_faulted()
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"initialized": False},
+        {"sync_error": RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")},
+        {"sync_error": SystemExit(1)},
+    ],
+)
+def test_cuda_context_not_faulted(monkeypatch, options):
+    _torch_with_cuda(monkeypatch, **options)
+    assert not cuda_context_faulted()
+
+
+def test_cuda_context_not_faulted_without_torch(monkeypatch):
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    assert not cuda_context_faulted()

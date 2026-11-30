@@ -15,6 +15,7 @@ from cogito.core import worker as worker_module
 from cogito.core.exceptions import (
     GPUFaultError,
     PredictorOutOfMemoryError,
+    WorkerPredictionError,
     WorkerUnavailableError,
 )
 from cogito.core.worker import (
@@ -26,21 +27,49 @@ from cogito.core.worker import (
     _GPUFaultCoordinator,
 )
 
+# A stand-in for torch inside the worker, whose CUDA context a fault breaks: as
+# with a real sticky error, every later CUDA call fails.
+FAKE_TORCH = textwrap.dedent(
+    """
+    import types
+
+    FAULT = "CUDA error: an illegal memory access was encountered"
+    state = {"faulted": False}
+
+
+    def _synchronize():
+        if state["faulted"]:
+            raise RuntimeError(FAULT)
+
+
+    cuda = types.SimpleNamespace(
+        is_initialized=lambda: True,
+        synchronize=_synchronize,
+    )
+    """
+)
+
 FAULTY_PREDICTOR = textwrap.dedent(
     """
     import os
     import time
+
+    import torch
 
 
     class Predictor:
         def setup(self):
             pass
 
-        def predict(self, fault=False, oom=False, exit_code=None, block=0.0):
+        def predict(
+            self, fault=False, message=None, oom=False, exit_code=None, block=0.0
+        ):
             if fault:
-                raise RuntimeError(
-                    "CUDA error: an illegal memory access was encountered"
-                )
+                torch.state["faulted"] = True
+                raise RuntimeError(torch.FAULT)
+            if message is not None:
+                # E.g. a request input echoed in an exception: the GPU is fine.
+                raise ValueError(message)
             if oom:
                 raise RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
             if exit_code is not None:
@@ -77,6 +106,7 @@ def faults(monkeypatch):
 def supervisors(tmp_path, monkeypatch):
     """Start supervisors of faulty predictors, and stop them even on failure."""
     (tmp_path / "cogito_faulty_predictor.py").write_text(FAULTY_PREDICTOR)
+    (tmp_path / "torch.py").write_text(FAKE_TORCH)
     monkeypatch.syspath_prepend(str(tmp_path))
     started = []
 
@@ -147,6 +177,8 @@ def test_a_cuda_fault_restarts_every_mps_worker_on_its_gpu(supervisors, faults):
 
     assert isinstance(neighbour_error, GPUFaultError)
     assert "GPU fault on device 0" in str(neighbour_error)
+    # Another request's error message never reaches it.
+    assert "illegal memory access" not in str(neighbour_error)
     wait_until(lambda: restarted(supervisor, ["a", "b"], before))
     wait_until(supervisor.is_ready)
     assert supervisor["c"].pid == before["c"]
@@ -232,6 +264,24 @@ def test_without_mps_a_cuda_fault_restarts_only_its_worker(supervisors, faults):
     assert supervisor["b"].pid == before["b"]
     assert supervisor["b"].restarts == 0
     assert faults == [(["0"], "cuda_error")]
+
+
+def test_a_message_naming_a_cuda_fault_does_not_restart_the_gpu(supervisors, faults):
+    supervisor = supervisors(GROUPS)
+    before = pids(supervisor)
+
+    with pytest.raises(WorkerPredictionError) as error:
+        asyncio.run(
+            supervisor["a"].predict(
+                {"message": "CUDA: no preset named cudaErrorIllegalAddress"},
+                timeout=30.0,
+            )
+        )
+
+    assert not isinstance(error.value, GPUFaultError)
+    assert pids(supervisor) == before
+    assert supervisor.is_ready()
+    assert faults == []
 
 
 def test_an_out_of_memory_error_stays_in_its_worker(supervisors, faults):
