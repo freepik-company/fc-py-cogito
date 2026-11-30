@@ -102,3 +102,11 @@ class WorkerUnavailableError(Exception):
         super().__init__(f"Worker for predictor {predictor} is unavailable: {detail}")
         self.predictor = predictor
         self.detail = detail
+
+
+class AllocationError(Exception):
+    """
+    The GPU requests of the predictors do not fit the GPUs available.
+
+    The message is a report of what was requested and what was available.
+    """
