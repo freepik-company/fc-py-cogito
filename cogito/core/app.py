@@ -34,6 +34,7 @@ from cogito.core.exceptions import (
     NoThreadsAvailableError,
     PredictorOutOfMemoryError,
     SetupError,
+    WorkerModeRequiredError,
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
@@ -68,6 +69,9 @@ class Application:
                 extra={"error": str(e), "config_file_path": config_file_path},
             )
             self.config = ConfigFile.default()
+
+        if not self.config.cogito.runs_in_process:
+            raise WorkerModeRequiredError()
 
         if self.config.cogito.get_server_cache_dir:
             os.environ["HF_HOME"] = self.config.cogito.get_server_cache_dir
@@ -106,13 +110,6 @@ class Application:
         self.app.logger = self._logger
 
         self._set_default_routes()
-
-        if not self.config.cogito.runs_in_process:
-            raise ValueError(
-                "This configuration needs worker mode (more than one predictor, or "
-                "GPU resources declared), which the server does not run yet: only a "
-                "single predictor without GPU resources runs in process"
-            )
 
         map_route_to_model: Dict[str, str] = {}
         self.map_model_to_instance: Dict[str, BasePredictor] = {}

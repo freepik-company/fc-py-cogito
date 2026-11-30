@@ -127,11 +127,12 @@ class CogitoConfig(v1):
 
     @property
     def get_route(self) -> Optional[RouteConfig]:
-        # A single predictor serves its own route, or v1's default one.
+        # A single predictor serves its own route, else server.route, else
+        # v1's default one.
         predictor = self._single_predictor
         if predictor is None:
             return super().get_route
-        return predictor.get_route or RouteConfig.default()
+        return predictor.get_route or self.server.route or RouteConfig.default()
 
     @property
     def get_route_path(self) -> str:
@@ -159,9 +160,10 @@ class CogitoConfig(v1):
 
     @property
     def get_server_threads(self) -> int:
-        # In v2 the concurrency is declared by each predictor.
+        # In v2 the concurrency is declared by each predictor; server.threads
+        # still applies to a predictor that does not set its own.
         predictor = self._single_predictor
-        if predictor is None:
+        if predictor is None or "threads" not in predictor.model_fields_set:
             return super().get_server_threads
         return predictor.get_threads
 

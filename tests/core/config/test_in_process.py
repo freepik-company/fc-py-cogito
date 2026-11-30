@@ -77,3 +77,22 @@ def test_v2_single_predictor_without_route_serves_the_default_one():
 
     assert config.get_route_path == "/v1/predict"
     assert config.get_route_name == "Predict"
+
+
+def test_v2_single_predictor_without_route_keeps_server_route():
+    data = yaml.safe_load(V2_SINGLE)
+    del data["predictors"][0]["route"]
+    data["server"]["route"] = {"name": "Legacy", "path": "/v1/generate"}
+
+    config = CogitoConfig(**data)
+
+    assert config.get_route_path == "/v1/generate"
+    assert config.get_route_name == "Legacy"
+
+
+def test_v2_single_predictor_without_threads_keeps_server_threads():
+    data = yaml.safe_load(V2_SINGLE)
+    data["server"]["threads"] = 4
+    del data["predictors"][0]["threads"]
+
+    assert CogitoConfig(**data).get_server_threads == 4

@@ -2,7 +2,7 @@ import pytest
 from unittest.mock import patch, MagicMock
 
 from cogito.lib.prediction import Predict
-from cogito.core.exceptions import ConfigFileNotFoundError
+from cogito.core.exceptions import ConfigFileNotFoundError, WorkerModeRequiredError
 
 
 class MockPredictor:
@@ -111,3 +111,17 @@ def test_run_general_exception(
         predictor = Predict("/path/to/cogito.yaml")
 
     assert "Test exception" in str(excinfo.value)
+
+
+@patch("cogito.lib.prediction.build_config_file")
+@patch("cogito.lib.prediction.instance_class")
+def test_predict_refuses_a_config_that_needs_worker_mode(
+    mock_instance_class, mock_build_config_file, mock_config_file
+):
+    mock_config_file.cogito.runs_in_process = False
+    mock_build_config_file.return_value = mock_config_file
+
+    with pytest.raises(WorkerModeRequiredError):
+        Predict("/path/to/cogito.yaml")
+
+    mock_instance_class.assert_not_called()
