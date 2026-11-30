@@ -23,6 +23,15 @@ class ModelDownloadError(Exception):
         super().__init__(f"Unable to download model {model_path}: {error}")
 
 
+class WorkerModeRequiredError(ValueError):
+    def __init__(self):
+        super().__init__(
+            "This configuration needs worker mode (more than one predictor, or "
+            "GPU resources declared), which cogito does not run yet: only a "
+            "single predictor without GPU resources runs in process"
+        )
+
+
 class NoThreadsAvailableError(Exception):
     def __init__(self, class_name: str):
         super().__init__(f"No threads available for {class_name}")

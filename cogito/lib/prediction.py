@@ -5,7 +5,11 @@ from cogito.core.utils import (
     instance_class,
     wrap_handler,
 )
-from cogito.core.exceptions import NoSetupMethodError, PredictorSetupError
+from cogito.core.exceptions import (
+    NoSetupMethodError,
+    PredictorSetupError,
+    WorkerModeRequiredError,
+)
 
 
 # SDK Predictor class
@@ -15,6 +19,8 @@ class Predict:
     def __init__(self, config_path):
         # Build config
         config = build_config_file(config_path)
+        if not config.cogito.runs_in_process:
+            raise WorkerModeRequiredError()
 
         # Get predictor path and instance
         self.predictor_path = config.cogito.get_predictor
