@@ -162,22 +162,22 @@ _FATAL_CUDA_ERRORS = (
     (
         "cudaErrorMpsConnectionFailed",
         805,
-        "mps client failed to connect to the mps control daemon or the mps server",
+        "MPS client failed to connect to the MPS control daemon or the MPS server",
     ),
     (
         "cudaErrorMpsRpcFailure",
         806,
-        "the remote procedural call between the mps server and the mps client failed",
+        "the remote procedural call between the MPS server and the MPS client failed",
     ),
     (
         "cudaErrorMpsServerNotReady",
         807,
-        "mps server is not ready to accept new mps client requests",
+        "MPS server is not ready to accept new MPS client requests",
     ),
     (
         "cudaErrorMpsClientTerminated",
         810,
-        "the mps client has been terminated by the server",
+        "the MPS client has been terminated by the server",
     ),
 )
 
@@ -202,7 +202,7 @@ def is_fatal_gpu_error(error: BaseException) -> bool:
         return False
     lowered = message.lower()
     for name, _code, text in _FATAL_CUDA_ERRORS:
-        if name in message or ("cuda" in lowered and text in lowered):
+        if name in message or ("cuda" in lowered and text.lower() in lowered):
             return True
     return False
 

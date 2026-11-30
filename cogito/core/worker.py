@@ -1706,6 +1706,12 @@ class SupervisedWorker:
                         _EXIT_CHECK_INTERVAL,
                     )
                 if self._stopping.is_set():
+                    with self._lock:
+                        owned_by_stop = worker is self._stopping_worker
+                    if not owned_by_stop:
+                        # Killed for a GPU fault: stop() does not know it any more.
+                        # Without a thread: this may run while the interpreter exits.
+                        worker.terminate(timeout=1.0)
                     return
                 uptime = time.monotonic() - started_at
                 with self._lock:
