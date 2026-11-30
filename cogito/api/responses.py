@@ -4,7 +4,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 
-class ResultResponse(BaseModel):
+class ResultResponse(BaseModel):    
     inference_time_seconds: float
     input: Optional[dict[str, Any]] = None
     result: Any
@@ -15,7 +15,9 @@ class ErrorResponse(BaseModel):
     traceback: Optional[str] = None
 
     def to_json_response(self) -> JSONResponse:
-        return JSONResponse(status_code=500, content=self.model_dump(exclude_none=True))
+        return JSONResponse(
+            status_code=500, content=self.model_dump(exclude_none=True)
+        )
 
 
 class BadRequestResponse(BaseModel):

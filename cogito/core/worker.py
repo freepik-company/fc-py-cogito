@@ -1579,8 +1579,13 @@ class SupervisedWorker:
         try:
             return await worker.predict(inputs, timeout)
         except GPUFaultError:
-            # Not the error message: it goes to the requests of other workers.
-            self._coordinator.report_worker(self, "cuda_error", "fatal CUDA error")
+            with self._lock:
+                # Not when a fault already killed it: that is the error being
+                # raised here.
+                current = self._worker is worker and self._fault is None
+            if current:
+                # Not the error message: it goes to the requests of other workers.
+                self._coordinator.report_worker(self, "cuda_error", "fatal CUDA error")
             raise
 
     def fault(self, episode: _FaultEpisode, detail: str) -> bool:
