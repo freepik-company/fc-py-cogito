@@ -143,3 +143,9 @@ def test_report_keeps_exact_amounts():
 def test_invalid_request(gpus):
     with pytest.raises(ValueError, match="gpus of predictor 'a'"):
         allocate({"a": gpus}, inventory(2))
+
+
+def test_huge_integer_request_fails_on_capacity():
+    # math.isfinite() would raise OverflowError on an int beyond float range.
+    with pytest.raises(AllocationError, match="predictor 'a'"):
+        allocate({"a": 10**400}, inventory(1))

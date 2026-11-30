@@ -76,7 +76,7 @@ def _request(predictor: str, gpus: float) -> Fraction:
     if (
         isinstance(gpus, bool)
         or not isinstance(gpus, (int, float))
-        or not math.isfinite(gpus)
+        or (isinstance(gpus, float) and not math.isfinite(gpus))
     ):
         raise ValueError(f"gpus of predictor {predictor!r} must be a finite number")
     amount = Fraction(str(gpus))
