@@ -9,7 +9,7 @@ import time
 import pytest
 
 from cogito.core import gateway, worker
-from cogito.core.app import Application
+from cogito.core.app import Application, _paths_may_overlap
 from cogito.core.config.file import ConfigFile
 from cogito.core.exceptions import (
     WorkerPredictionError,
@@ -423,11 +423,47 @@ def test_worker_mode_shows_one_route_per_predictor_in_openapi(two_predictors):
     assert schemas["timesResponse"]["properties"]["result"]["type"] == "integer"
 
 
-@pytest.mark.parametrize("upper_path", ["/v1/{kind}", "/v1/{kind}/", "/{path:path}"])
+@pytest.mark.parametrize(
+    "upper_path",
+    [
+        "/v1/{kind}",
+        "/v1/{kind}/",
+        "/{path:path}",
+        "/v1/{kind:path}",
+        "/{version}/times",
+        "/{version}/{kind}",
+    ],
+)
 def test_routes_that_overlap_are_rejected(two_predictors, upper_path):
     # times gets /v1/times, which upper's path would also match.
     with pytest.raises(ValueError, match="'upper'.*'times'.*overlap"):
         Application(two_predictors(upper_path=upper_path))
+
+
+@pytest.mark.parametrize(
+    "first, second, overlap",
+    [
+        # alepalma91: both take '/v1/sdxl/predict'.
+        ("/v1/{model}/predict", "/v1/sdxl/{action}", True),
+        # ivanmunozruiz: both take '/v1/times'.
+        ("/{a}/times", "/v1/{b}", True),
+        # vbuenog and ivanmunozruiz: typed convertors, both take '/v1/1'.
+        ("/v1/{id:int}", "/v1/{n:int}", True),
+        ("/v1/{id:float}", "/v1/{n:float}", True),
+        ("/v1/{id:uuid}", "/v1/{n:uuid}", True),
+        # Convertor types are not compared.
+        ("/v1/{id:int}", "/v1/sdxl", True),
+        ("/v1/{rest:path}", "/v1/sdxl/predict", True),
+        ("/v1/{rest:path}", "/v1", True),
+        ("/v1/{model}", "/v2/{model}", False),
+        ("/v1/{model}", "/v1/{model}/predict", False),
+        ("/v1/sdxl", "/v1/flux", False),
+        ("/", "/v1/sdxl", False),
+    ],
+)
+def test_paths_overlap_when_a_request_could_match_both(first, second, overlap):
+    assert _paths_may_overlap(first, second) is overlap
+    assert _paths_may_overlap(second, first) is overlap
 
 
 def test_routes_that_only_share_a_prefix_are_accepted(two_predictors):

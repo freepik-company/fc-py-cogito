@@ -6,12 +6,11 @@ import os
 import re
 import sys
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import uvicorn
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
-from starlette.routing import compile_path
 
 from cogito.api.handlers import (
     create_health_check_handler,
@@ -368,19 +367,50 @@ class Application:
 def _reject_overlapping_routes(routes) -> None:
     """
     Raise ValueError if a request could match the route of two predictors: only
-    the first would ever get it. '/v1/{model}' takes '/v1/sdxl', for example.
+    the first would ever get it. '/v1/{model}' takes '/v1/sdxl', and
+    '/v1/{model}/predict' and '/v1/sdxl/{action}' both take '/v1/sdxl/predict'.
     Equal paths are already rejected by the config.
+
+    A parameter takes any segment and a path convertor everything after it,
+    whatever their convertors: '/v1/{id:int}' and '/v1/sdxl' are rejected too.
     """
     for (first, first_route), (second, second_route) in itertools.combinations(
         routes, 2
     ):
-        # '/v1/sdxl' and '/v1/sdxl/' reach the same handler.
-        paths = [route.path.rstrip("/") or "/" for route in (first_route, second_route)]
-        for a, b in (paths, paths[::-1]):
-            regex, _, _ = compile_path(a)
-            # A request path b would match: every parameter filled in.
-            if regex.match(re.sub(r"{[^}]*}", "x", b)):
-                raise ValueError(
-                    f"routes of predictors '{first.name}' ({first_route.path}) "
-                    f"and '{second.name}' ({second_route.path}) overlap"
-                )
+        if _paths_may_overlap(first_route.path, second_route.path):
+            raise ValueError(
+                f"routes of predictors '{first.name}' ({first_route.path}) "
+                f"and '{second.name}' ({second_route.path}) overlap"
+            )
+
+
+def _segments(path: str) -> List[str]:
+    # '/v1/sdxl' and '/v1/sdxl/' reach the same handler.
+    stripped = path.strip("/")
+    return stripped.split("/") if stripped else []
+
+
+def _paths_may_overlap(a: str, b: str) -> bool:
+    """Whether some request path matches both route paths, segment by segment"""
+    a_segments, b_segments = _segments(a), _segments(b)
+    for index in range(max(len(a_segments), len(b_segments))):
+        a_segment = a_segments[index] if index < len(a_segments) else None
+        b_segment = b_segments[index] if index < len(b_segments) else None
+        # A path convertor takes the rest of the request path, '/' included.
+        if any(
+            segment is not None and re.search(r"{[^}]*:path}", segment)
+            for segment in (a_segment, b_segment)
+        ):
+            return True
+        if a_segment is None or b_segment is None:
+            return False
+        if not _segments_may_overlap(a_segment, b_segment):
+            return False
+    return True
+
+
+def _segments_may_overlap(a: str, b: str) -> bool:
+    # A segment with a parameter may take any segment, whatever its convertor.
+    if "{" in a or "{" in b:
+        return True
+    return a == b
