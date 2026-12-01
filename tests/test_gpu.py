@@ -983,3 +983,83 @@ def test_gpu_usage_of_no_gpu_does_not_touch_nvml(fake_nvml):
 
     assert gpu_usage([]) == {}
     assert nvml.shutdowns == 0
+
+
+class FakeUtilizationNvml(FakeNvml):
+    """FakeNvml with per-process utilisation samples, by index."""
+
+    NVML_ERROR_NOT_FOUND = 6
+    NVMLError = FakeNvmlError
+
+    def __init__(self, devices, samples=None, **kwargs):
+        super().__init__(devices, **kwargs)
+        # By index: [(pid, timeStamp, smUtil)] or an exception.
+        self.samples = samples or {}
+        self.since = []
+
+    def nvmlDeviceGetProcessUtilization(self, handle, timeStamp):
+        self.since.append((handle, timeStamp))
+        samples = self.samples.get(handle, [])
+        if isinstance(samples, Exception):
+            raise samples
+        return [
+            types.SimpleNamespace(pid=pid, timeStamp=at, smUtil=sm, memUtil=0)
+            for pid, at, sm in samples
+        ]
+
+
+@pytest.fixture
+def utilization_nvml(monkeypatch):
+    monkeypatch.setattr(gpu, "_process_utilization_read_at", {})
+
+    def install(**kwargs):
+        nvml = FakeUtilizationNvml(THREE_GPUS, **kwargs)
+        monkeypatch.setitem(sys.modules, "pynvml", nvml)
+        return nvml
+
+    return install
+
+
+def test_gpu_usage_reads_the_latest_utilisation_of_each_process(utilization_nvml):
+    utilization_nvml(
+        samples={
+            0: [(11, 2, 40), (11, 1, 90), (22, 1, 5), (33, 1, 2**32 - 1)],
+        }
+    )
+
+    # An invalid value is unknown, not a percentage.
+    assert gpu_usage([0])[0].process_utilization == {11: 40, 22: 5, 33: None}
+
+
+def test_gpu_usage_without_samples_means_no_process_ran(utilization_nvml):
+    utilization_nvml(
+        samples={0: FakeNvmlError(FakeUtilizationNvml.NVML_ERROR_NOT_FOUND)}
+    )
+
+    assert gpu_usage([0])[0].process_utilization == {}
+
+
+def test_gpu_usage_without_process_utilisation_keeps_it_unknown(utilization_nvml):
+    utilization_nvml(samples={0: FakeNvmlError(3)})
+
+    usage = gpu_usage([0])[0]
+
+    assert usage.process_utilization is None
+    assert usage.processes == {}
+
+
+def test_gpu_usage_reads_the_samples_since_the_previous_read(
+    utilization_nvml, monkeypatch
+):
+    nvml = utilization_nvml()
+    now = [100.0, 103.5]
+    # Patches time.time for everything: the last value stays for other callers.
+    monkeypatch.setattr(
+        gpu.time, "time", lambda: now.pop(0) if len(now) > 1 else now[0]
+    )
+
+    gpu_usage([0])
+    gpu_usage([0])
+
+    # The first read looks one second back, the next one since the first.
+    assert nvml.since == [(0, 99_000_000), (0, 100_000_000)]

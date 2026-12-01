@@ -10,6 +10,7 @@ import time
 import pytest
 
 from cogito.api import handlers
+from cogito.core import metrics as cogito_metrics
 from cogito.core import gateway, worker
 from cogito.core.app import Application, _paths_may_overlap
 from cogito.core.config.file import ConfigFile
@@ -18,7 +19,7 @@ from cogito.core.exceptions import (
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
-from cogito.gpu import GPUDevice, GPUInventory
+from cogito.gpu import GPUDevice, GPUInventory, GPUUsage
 
 GB = 1024**3
 
@@ -763,3 +764,41 @@ def test_resources_in_worker_mode_lists_every_predictor_and_its_worker(
         assert predictor["usage"] == {"pid": pids[name], "gpu_memory_used": None}
         assert pids[name] not in (None, os.getpid())
     assert_no_worker_left()
+
+
+def test_metrics_export_the_gpu_gauges_of_the_resources_read(
+    tmp_path, echo_predictor, no_workers, cpu_only, monkeypatch
+):
+    pid = os.getpid()
+    monkeypatch.setattr(
+        handlers,
+        "gpu_inventory",
+        lambda: GPUInventory(
+            devices=(GPUDevice(0, "GPU-0", "NVIDIA L4", 24 * 1024**3),)
+        ),
+    )
+    monkeypatch.setattr(
+        handlers,
+        "gpu_usage",
+        lambda indices: {
+            0: GPUUsage(
+                memory_used=0,
+                memory_free=0,
+                utilization_gpu=12,
+                utilization_memory=1,
+                processes={pid: 1024},
+                process_utilization={pid: 7},
+            )
+        },
+    )
+    monkeypatch.setattr(handlers, "host_pid_namespace", lambda: True)
+    monkeypatch.setattr(cogito_metrics, "_gpu_source", None)
+    application = Application(write_v2_config(tmp_path))
+    [route] = [r for r in application.app.routes if r.path == "/metrics"]
+
+    response = asyncio.run(route.endpoint(None))
+    text = response.body.decode()
+
+    assert 'gpu_memory_used_bytes{device="0",predictor="echo"} 1024.0' in text
+    assert 'gpu_utilization_percent{device="0",predictor="echo"} 7.0' in text
+    assert 'gpu_device_utilization_percent{device="0"} 12.0' in text
