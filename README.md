@@ -155,7 +155,12 @@ cogito-cli predict --payload '{"input_text": "sample text", "threshold": 0.7}'
 
 # Using a payload from a file
 cogito-cli predict --payload "$(cat input_data.json)"
+
+# Choosing the predictor when the config declares several
+cogito-cli predict --predictor sdxl --payload '{"prompt": "a red bicycle"}'
 ```
+
+With a single predictor `--predictor` can be left out. Predictions outside the server run the predictor in the CLI's own process, so the selected predictor must not declare GPU resources (`gpus`, `gpu_memory` or `gpu_compute`); serve those with `cogito-cli run`.
 
 #### Running Training (Optional)
 
@@ -319,6 +324,8 @@ import json
 
 # Initialize the predictor with your configuration
 predictor = Predict("./cogito.yaml")
+# When the configuration declares several predictors, name the one to run:
+# predictor = Predict("./cogito.yaml", predictor="sdxl")
 
 # Setup the predictor (loads models, etc.)
 predictor.setup()
@@ -774,11 +781,12 @@ Command: `predict`
 #### Options:
 
 - `--payload TEXT`: Required. JSON payload containing the input data for prediction.
+- `--predictor TEXT`: Optional. Name of the predictor to run when the configuration declares several. Defaults to the only predictor when there is one.
 
 #### Usage:
 
 ```bash
-cogito-cli [-c config_path] predict --payload JSON_STRING
+cogito-cli [-c config_path] predict [--predictor NAME] --payload JSON_STRING
 ```
 
 **Examples:**
@@ -798,10 +806,17 @@ cogito-cli [-c config_path] predict --payload JSON_STRING
    cogito-cli predict --payload "$(cat input_data.json)"
    ```
 
+4. Run one of the predictors of a configuration that declares several:
+   ```bash
+   cogito-cli predict --predictor sdxl --payload '{"prompt": "a red bicycle"}'
+   ```
+
 **Behavior:**
 - Loads the configuration file specified by `-c` or uses the default path
 - Parses the JSON payload provided in the `--payload` option
-- Initializes a Predict instance based on the configuration
+- Initializes a Predict instance based on the configuration, for the predictor named by `--predictor` or the only one declared
+- Fails, listing the declared names, when the configuration declares several predictors and `--predictor` is missing or unknown
+- Fails when the selected predictor declares GPU resources, which only a worker started by `cogito-cli run` applies
 - Calls the `setup()` method if available (warns if not implemented)
 - Executes the prediction via the `run()` method with the provided payload
 - Prints the prediction result to stdout as formatted JSON (with 4-space indentation)
@@ -1187,9 +1202,12 @@ from cogito.lib.prediction import Predict
 
 **Constructor**:
 ```python
-Predict(config_path: str)
+Predict(config_path: str, predictor: Optional[str] = None)
 ```
 - `config_path`: Path to the cogito.yaml configuration file
+- `predictor`: Name of the predictor to run when the configuration declares several (`predictors:` in a `config_version: 2` file). Defaults to the only predictor when there is one.
+- Raises: `PredictorSelectionError` if the configuration declares several predictors and none is named, if the name is unknown, or if a name is given for a configuration without named predictors (versions 0 and 1)
+- Raises: `WorkerModeRequiredError` if the selected predictor declares GPU resources (`gpus`, `gpu_memory` or `gpu_compute`), which only a worker started by `cogito-cli run` applies
 
 **Methods**:
 

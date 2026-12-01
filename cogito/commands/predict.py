@@ -1,4 +1,5 @@
 import json
+from typing import Optional
 
 import click
 
@@ -10,26 +11,32 @@ from cogito.lib.prediction import Predict
 @click.option(
     "--payload", type=str, required=True, help="The payload for the prediction"
 )
+@click.option(
+    "--predictor",
+    type=str,
+    default=None,
+    help="The name of the predictor to run, when the config declares several",
+)
 @click.pass_obj
-def predict(ctx: click.Context, payload: str) -> None:
+def predict(ctx: click.Context, payload: str, predictor: Optional[str]) -> None:
     """
     Run a cogito prediction with the specified payload, printing the result to stdout.
 
-    Example: python -m cogito.cli predict --payload '{"key": "value"}'
+    Example: python -m cogito.cli predict --predictor sdxl --payload '{"key": "value"}'
     """
 
     # Load config and initialize predictor
     try:
         config_path = ctx.get("config_path")
         payload_data = json.loads(payload)
-        predictor = Predict(config_path)
+        predict_sdk = Predict(config_path, predictor=predictor)
     except Exception as e:
         click.echo(f"Error initializing the predictor: {e}", err=True, color=True)
         exit(1)
 
     # Setup predictor
     try:
-        predictor.setup()
+        predict_sdk.setup()
     except NoSetupMethodError as e:
         click.echo(f"Warning: {e}", err=True, color=True)
     except Exception as e:
@@ -38,7 +45,7 @@ def predict(ctx: click.Context, payload: str) -> None:
 
     # Run predictor
     try:
-        result = predictor.run(payload_data)
+        result = predict_sdk.run(payload_data)
 
         click.echo(result.model_dump_json(indent=4))
     except ConfigFileNotFoundError as e:

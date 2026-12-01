@@ -108,18 +108,10 @@ class CogitoConfig(v1):
         """
         Whether the predictor runs in the server process, without workers.
 
-        Only a single predictor without GPU resources does: gpu_memory and
-        gpu_compute count even with gpus 0, since they cap the GPUs the predictor
-        inherits and only a worker process applies them.
+        Only a single predictor without GPU resources does (see
+        PredictorConfig.runs_in_process).
         """
-        if len(self.predictors) != 1:
-            return False
-        resources = self.predictors[0].get_resources
-        return (
-            resources.gpus == 0
-            and resources.gpu_memory is None
-            and resources.gpu_compute is None
-        )
+        return len(self.predictors) == 1 and self.predictors[0].runs_in_process
 
     @property
     def _single_predictor(self) -> Optional[PredictorConfig]:
