@@ -51,7 +51,11 @@ TOY_PREDICTORS = {
                 self.setup_pid = os.getpid()
                 self.calls = 0
 
-            async def predict(self, crash: bool = False, delay: float = 0.0) -> dict:
+            async def predict(
+                self, crash: bool = False, delay: float = 0.0, started: str = ""
+            ) -> dict:
+                if started:
+                    open(started, "w").close()
                 await asyncio.sleep(delay)
                 if crash:
                     os._exit(3)
@@ -170,7 +174,7 @@ def test_two_predictors_serve_interleaved_requests_each_in_its_own_process(
 
 @pytest.mark.parametrize("crash", ["exit", "sigkill"])
 def test_a_crashing_predictor_is_restarted_without_touching_the_other(
-    supervisor, crash
+    supervisor, crash, tmp_path
 ):
     text, counter = supervisor["text"], supervisor["counter"]
     text_pid, counter_pid = text.pid, counter.pid
@@ -187,8 +191,16 @@ def test_a_crashing_predictor_is_restarted_without_touching_the_other(
         if crash == "exit":
             dying = counter.predict({"crash": True, "delay": 0.1}, TIMEOUT)
         else:
-            dying = asyncio.ensure_future(counter.predict({"delay": 10.0}, TIMEOUT))
-            await asyncio.sleep(0.1)
+            started = tmp_path / "counter-started"
+            dying = asyncio.ensure_future(
+                counter.predict({"delay": 10.0, "started": str(started)}, TIMEOUT)
+            )
+            # Kill the worker only once the request is running in it.
+            deadline = time.monotonic() + 30.0
+            while not started.exists():
+                if time.monotonic() > deadline:
+                    raise AssertionError("the counter request never reached its worker")
+                await asyncio.sleep(0.02)
             os.kill(counter_pid, signal.SIGKILL)
         return await asyncio.gather(dying, *slow_texts, return_exceptions=True)
 
