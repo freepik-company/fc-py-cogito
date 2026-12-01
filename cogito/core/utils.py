@@ -104,9 +104,13 @@ def wrap_handler(
 ) -> Callable:
     class_name, input_model = create_request_model(descriptor, original_handler)
 
-    return_input = config.get_cogito_param('server.return_input_on_response') if config else True
+    return_input = (
+        config.get_cogito_param("server.return_input_on_response") if config else True
+    )
     return_traceback = (
-        config.get_cogito_param('server.return_traceback_on_response') if config else False
+        config.get_cogito_param("server.return_traceback_on_response")
+        if config
+        else False
     )
 
     # Check if the original handler is an async function

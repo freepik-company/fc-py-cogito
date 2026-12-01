@@ -37,7 +37,8 @@ memory) through NVML, with the pynvml module of the optional cogito[gpu] extra
 the host is CPU-only.
 
 gpu_usage() reads the current memory, utilisation and compute processes of the
-GPUs given, through NVML too, and is empty in the same cases. host_pid_namespace()
+GPUs given, and the utilisation of each process, through NVML too, and is empty
+in the same cases. host_pid_namespace()
 tells whether the PIDs NVML reports are this process's own.
 
 cogito never depends on torch: without it apply_memory_limit() does nothing.
@@ -49,6 +50,7 @@ import re
 import stat
 import sys
 import threading
+import time
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Callable, Dict, List, Optional, Tuple
@@ -447,6 +449,13 @@ class GPUUsage:
     NVML cannot tell the memory of one of its entries; processes itself is None
     when NVML cannot list them, which is not the same as a GPU with none. The PIDs
     are the ones NVML sees, host PIDs: see host_pid_namespace().
+
+    process_utilization maps the PID of every process NVML sampled since the
+    previous read of the GPU (the last second on the first one) to the percent of
+    time it used the streaming multiprocessors, in its latest sample, None for a
+    PID when NVML reports an invalid value. A compute process missing from it ran
+    nothing on the GPU in that time. It is None when NVML cannot tell (e.g. not
+    supported by the GPU or the driver).
     """
 
     memory_used: int
@@ -454,6 +463,7 @@ class GPUUsage:
     utilization_gpu: Optional[int]
     utilization_memory: Optional[int]
     processes: Optional[Dict[int, Optional[int]]]
+    process_utilization: Optional[Dict[int, Optional[int]]] = None
 
 
 def gpu_usage(indices: List[int]) -> Dict[int, GPUUsage]:
@@ -504,6 +514,7 @@ def gpu_usage(indices: List[int]) -> Dict[int, GPUUsage]:
                 utilization_gpu=utilization_gpu,
                 utilization_memory=utilization_memory,
                 processes=_compute_processes(pynvml, handle, index),
+                process_utilization=_process_utilization(pynvml, handle, index),
             )
     finally:
         try:
@@ -535,6 +546,40 @@ def _compute_processes(
         elif pid not in unknown:
             memory[pid] = memory.get(pid, 0) + int(used)
     return memory
+
+
+# When each GPU's process utilisation was last read, in microseconds since the
+# epoch (NVML's timestamps), so each read returns the samples since the previous.
+_process_utilization_read_at: Dict[int, int] = {}
+_process_utilization_lock = threading.Lock()
+# How far back the first read of a GPU's process utilisation looks.
+_FIRST_PROCESS_UTILIZATION_WINDOW_US = 1_000_000
+
+
+def _process_utilization(
+    pynvml, handle, index: int
+) -> Optional[Dict[int, Optional[int]]]:
+    now = int(time.time() * 1_000_000)
+    with _process_utilization_lock:
+        since = _process_utilization_read_at.get(
+            index, now - _FIRST_PROCESS_UTILIZATION_WINDOW_US
+        )
+        _process_utilization_read_at[index] = now
+    try:
+        samples = pynvml.nvmlDeviceGetProcessUtilization(handle, since)
+    except Exception as error:
+        # NOT_FOUND: no sample since then, so no process ran anything.
+        not_found = getattr(pynvml, "NVML_ERROR_NOT_FOUND", None)
+        if not_found is None or getattr(error, "value", None) != not_found:
+            _logger.debug("No process utilisation for GPU %d", index, exc_info=True)
+            return None
+        samples = []
+    latest: Dict[int, Tuple[int, Optional[int]]] = {}
+    for sample in samples:
+        pid, at, sm = int(sample.pid), int(sample.timeStamp), int(sample.smUtil)
+        if pid not in latest or at >= latest[pid][0]:
+            latest[pid] = (at, sm if 0 <= sm <= 100 else None)
+    return {pid: sm for pid, (_at, sm) in latest.items()}
 
 
 # The inode of the initial (host) PID namespace, PROC_PID_INIT_INO in Linux.

@@ -1,7 +1,9 @@
 import asyncio
+import logging
 import os
 import re
 import time
+from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from fastapi import Request, Response
@@ -17,6 +19,8 @@ from cogito.gpu import (
     gpu_usage,
     host_pid_namespace,
 )
+
+_logger = logging.getLogger(__name__)
 
 
 def create_health_check_handler(readiness_file: str, supervisor=None) -> Callable:
@@ -54,24 +58,36 @@ def create_health_check_handler(readiness_file: str, supervisor=None) -> Callabl
     return health_check_handler
 
 
-async def metrics_handler(request: Request) -> Response:
-    return Response(content=generate_latest(), media_type="text/plain")
-
-
 async def version_handler(request: Request) -> JSONResponse:
     return JSONResponse({"version": __version__})
 
 
 # How long a /resources response is served again before NVML is read anew.
 RESOURCES_CACHE_SECONDS = 1.0
+# How long a /metrics scrape waits for the NVML read before it answers without the
+# GPU metrics.
+METRICS_GPU_WAIT_SECONDS = 2.0
 
 
-def create_resources_handler(config, supervisor=None) -> Callable:
+@dataclass(frozen=True)
+class GPUSnapshot:
     """
-    Build the /resources handler: the GPUs this process may use with their current
-    usage, and each predictor's allocation and usage, read from NVML.
+    One NVML read: the /resources response (body) and the GPU metrics exported on
+    /metrics, by gauge name, as (value, labels) pairs. at is time.monotonic().
+    """
 
-    The GPUs are the ones found when the handler is built, at startup, the same
+    at: float
+    body: Dict[str, Any]
+    metrics: Dict[str, List[Tuple[float, Dict[str, str]]]]
+
+
+class GPUResourcesReader:
+    """
+    Reads the GPUs this process may use with their current usage, and each
+    predictor's allocation and usage, from NVML: what /resources returns and the
+    GPU metrics /metrics exports.
+
+    The GPUs are the ones found when the reader is built, at startup, the same
     ones predictors are placed on: a GPU NVML can no longer read stays listed,
     without usage. In worker mode the allocation of a predictor is the one its
     worker was started with; in process there is none, the predictor uses the GPUs
@@ -82,19 +98,61 @@ def create_resources_handler(config, supervisor=None) -> Callable:
     NVML cannot read, NVML not listing the PID (e.g. under CUDA MPS) or a process
     outside the host's PID namespace, whose PIDs NVML's cannot be matched with.
 
-    One NVML read runs at a time, shared by every request that comes while it
-    runs, cancelled ones included, and its response is served again for
-    RESOURCES_CACHE_SECONDS, so callers polling the endpoint, or an NVML call that
-    hangs, hold at most one thread of the executor /health-check shares.
+    One NVML read runs at a time, shared by every caller that comes while it runs,
+    cancelled ones included, and it is served again for RESOURCES_CACHE_SECONDS,
+    so callers polling /resources or /metrics, or an NVML call that hangs, hold at
+    most one thread of the executor /health-check shares.
     """
-    inventory = gpu_inventory()
-    indices = [device.index for device in inventory.devices]
-    cached: Dict[str, Any] = {}
-    # The NVML read in progress, shared by every request that needs it.
-    reading: Dict[str, "asyncio.Future"] = {}
 
-    def resources() -> Dict[str, Any]:
-        usage = gpu_usage(indices)
+    def __init__(self, config, supervisor=None):
+        self._config = config
+        self._supervisor = supervisor
+        self._inventory = gpu_inventory()
+        self._indices = [device.index for device in self._inventory.devices]
+        self._snapshot: Optional[GPUSnapshot] = None
+        # The NVML read in progress, shared by every caller that needs it.
+        self._reading: Optional["asyncio.Future"] = None
+
+    async def read(self) -> GPUSnapshot:
+        snapshot = self._snapshot
+        if (
+            snapshot is not None
+            and time.monotonic() - snapshot.at < RESOURCES_CACHE_SECONDS
+        ):
+            return snapshot
+        # Nothing awaits between this check and storing the read: callers run on
+        # one event loop, so two can never start a read each.
+        if self._reading is None:
+            self._reading = asyncio.ensure_future(self._refresh())
+        # shield: a cancelled caller (a timeout, a client gone) leaves the read
+        # running for the next one instead of starting another thread.
+        return await asyncio.shield(self._reading)
+
+    def gpu_metrics(self) -> Dict[str, List[Tuple[float, Dict[str, str]]]]:
+        """
+        The GPU metrics of the last read, without reading NVML; empty when that
+        read is older than a scrape waits for, so a hung NVML exports no GPU
+        metric rather than stale ones.
+        """
+        snapshot = self._snapshot
+        if snapshot is None or time.monotonic() - snapshot.at > (
+            RESOURCES_CACHE_SECONDS + METRICS_GPU_WAIT_SECONDS
+        ):
+            return {}
+        return snapshot.metrics
+
+    async def _refresh(self) -> GPUSnapshot:
+        try:
+            # NVML calls block; run them off the event loop thread.
+            snapshot = await asyncio.to_thread(self._read)
+            self._snapshot = snapshot
+            return snapshot
+        finally:
+            self._reading = None
+
+    def _read(self) -> GPUSnapshot:
+        inventory, config = self._inventory, self._config
+        usage = gpu_usage(self._indices)
         own_pids = host_pid_namespace()
         devices = [
             {
@@ -112,14 +170,14 @@ def create_resources_handler(config, supervisor=None) -> Callable:
             return _process_usage(pid, _device_indices(visible, inventory), usage)
 
         predictors = {}
-        if supervisor is None:
+        if self._supervisor is None:
             for name in _in_process_predictors(config):
                 predictors[name] = {
                     "allocation": None,
                     "usage": process_usage(os.getpid(), None),
                 }
         else:
-            for worker in supervisor:
+            for worker in self._supervisor:
                 spec = worker.spec
                 visible = _visible_devices(spec.cuda_visible_devices)
                 predictors[spec.name] = {
@@ -134,32 +192,115 @@ def create_resources_handler(config, supervisor=None) -> Callable:
                     },
                     "usage": process_usage(worker.pid, visible),
                 }
-        return {"devices": devices, "predictors": predictors}
+        body = {"devices": devices, "predictors": predictors}
+        return GPUSnapshot(
+            at=time.monotonic(),
+            body=body,
+            metrics=_gpu_metrics(body, usage, own_pids, inventory),
+        )
+
+
+def create_resources_handler(config, supervisor=None, *, reader=None) -> Callable:
+    """
+    Build the /resources handler: what a GPUResourcesReader reads, the one given or
+    a new one for config and supervisor.
+    """
+    if reader is None:
+        reader = GPUResourcesReader(config, supervisor)
 
     async def resources_handler(request: Request) -> JSONResponse:
-        if (
-            "body" in cached
-            and time.monotonic() - cached["at"] < RESOURCES_CACHE_SECONDS
-        ):
-            return JSONResponse(cached["body"])
-        # Nothing awaits between this check and storing the read: requests run on
-        # one event loop, so two can never start a read each.
-        if "task" not in reading:
-            reading["task"] = asyncio.ensure_future(refresh())
-        # shield: a cancelled request (a timeout, a client gone) leaves the read
-        # running for the next request instead of starting another thread.
-        return JSONResponse(await asyncio.shield(reading["task"]))
-
-    async def refresh() -> Dict[str, Any]:
-        try:
-            # NVML calls block; run them off the event loop thread.
-            body = await asyncio.to_thread(resources)
-            cached["body"], cached["at"] = body, time.monotonic()
-            return body
-        finally:
-            del reading["task"]
+        return JSONResponse((await reader.read()).body)
 
     return resources_handler
+
+
+def create_metrics_handler(reader: Optional[GPUResourcesReader] = None) -> Callable:
+    """
+    Build the /metrics handler. With a reader, each scrape first waits up to
+    METRICS_GPU_WAIT_SECONDS for its shared NVML read, so the GPU gauges export
+    a fresh one; past that, or when the read fails, the scrape answers anyway and
+    the GPU gauges export nothing.
+    """
+
+    async def metrics_handler(request: Request) -> Response:
+        if reader is not None:
+            try:
+                await asyncio.wait_for(reader.read(), METRICS_GPU_WAIT_SECONDS)
+            except asyncio.TimeoutError:
+                _logger.warning(
+                    "NVML did not answer within %ss: no GPU metrics in this scrape",
+                    METRICS_GPU_WAIT_SECONDS,
+                )
+            except Exception:
+                _logger.warning("Unable to read the GPU metrics", exc_info=True)
+        return Response(content=generate_latest(), media_type="text/plain")
+
+    return metrics_handler
+
+
+def _gpu_metrics(
+    body: Dict[str, Any],
+    usage: Dict[int, GPUUsage],
+    own_pids: bool,
+    inventory: GPUInventory,
+) -> Dict[str, List[Tuple[float, Dict[str, str]]]]:
+    """
+    The GPU gauges of one /resources read (see cogito.core.metrics), labelled with
+    the NVML index of the device and the predictor. A value that cannot be told
+    has no series, never 0: a GPU NVML cannot read, a PID NVML does not list on
+    the GPU (e.g. under CUDA MPS) or a process outside the host's PID namespace.
+    """
+    metrics: Dict[str, List[Tuple[float, Dict[str, str]]]] = {
+        "gpu_allocated_fraction": [],
+        "gpu_memory_used": [],
+        "gpu_utilization": [],
+        "gpu_device_utilization": [],
+    }
+    for device in inventory.devices:
+        device_usage = usage.get(device.index)
+        if device_usage is not None and device_usage.utilization_gpu is not None:
+            metrics["gpu_device_utilization"].append(
+                (device_usage.utilization_gpu, {"device": str(device.index)})
+            )
+
+    predictors = body["predictors"]
+    # In process every predictor is the same process: its usage, under the label
+    # of each of them, would be counted once per predictor.
+    shared_process = len(predictors) > 1 and all(
+        predictor["allocation"] is None for predictor in predictors.values()
+    )
+    for name, predictor in predictors.items():
+        allocation = predictor["allocation"]
+        visible = None if allocation is None else allocation["devices"]
+        indices = _device_indices(visible, inventory)
+        if indices is None:
+            continue
+        # gpus 0 is not placed: it inherits the GPUs of the gateway, no share.
+        if allocation is not None and visible is not None and allocation["gpus"]:
+            fraction = min(1.0, float(allocation["gpus"]))
+            for index in indices:
+                metrics["gpu_allocated_fraction"].append(
+                    (fraction, {"predictor": name, "device": str(index)})
+                )
+        pid = predictor["usage"]["pid"]
+        if not own_pids or pid is None or shared_process:
+            continue
+        for index in indices:
+            device_usage = usage.get(index)
+            if device_usage is None or device_usage.processes is None:
+                continue
+            if pid not in device_usage.processes:
+                continue
+            labels = {"predictor": name, "device": str(index)}
+            memory = device_usage.processes[pid]
+            if memory is not None:
+                metrics["gpu_memory_used"].append((memory, labels))
+            if device_usage.process_utilization is not None:
+                # A compute process NVML has no sample of ran nothing.
+                utilization = device_usage.process_utilization.get(pid, 0)
+                if utilization is not None:
+                    metrics["gpu_utilization"].append((utilization, labels))
+    return metrics
 
 
 def _device_usage(total: int, usage: Optional[GPUUsage]) -> Dict[str, Any]:
