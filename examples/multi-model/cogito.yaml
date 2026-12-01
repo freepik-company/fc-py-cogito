@@ -1,0 +1,43 @@
+cogito:
+  predictors:
+  - name: classifier
+    class: classifier:Predictor
+    route:
+      name: Classify
+      description: Classify the sentiment of a text
+      path: /v1/classify
+      tags:
+      - classify
+    threads: 2
+    resources:
+      gpus: 0.5
+      gpu_memory: 0.4
+      gpu_compute: 50
+  - name: embedder
+    class: embedder:Predictor
+    route:
+      name: Embed
+      description: Embed a text into a vector
+      path: /v1/embed
+      tags:
+      - embed
+    threads: 2
+    resources:
+      gpus: 0.5
+      gpu_memory: 0.4
+      gpu_compute: 50
+  server:
+    cache_dir: /tmp
+    description: Two predictors sharing one GPU
+    fastapi:
+      access_log: false
+      debug: false
+      host: 0.0.0.0
+      port: 8000
+    name: Multi-model example
+    readiness_file: $HOME/readiness.lock
+    return_input_on_response: true
+    return_traceback_on_response: false
+    threads: 1
+    version: 0.1.0
+config_version: 2
