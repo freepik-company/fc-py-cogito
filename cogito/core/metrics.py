@@ -25,7 +25,7 @@ gpu_faults = _meter.create_counter(
 )
 
 
-# GPU gauges, by name: what each exports, its unit and its labels. Their values
+# GPU gauges, by name: what each exports and its unit. Their values
 # come from the GPU source set with set_gpu_source() (the shared /resources read);
 # a value that cannot be told has no series, never 0.
 _GPU_GAUGES = {
