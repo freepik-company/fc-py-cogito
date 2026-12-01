@@ -862,3 +862,81 @@ def test_a_worker_that_never_exits_does_not_hold_the_gpu_forever(faults, caplog)
     coordinator.leave(first)
     coordinator.wait_all_down(episode, stuck)
     assert not coordinator.busy()
+
+
+def _released_from_a_stuck_worker(monkeypatch, policy):
+    """
+    A worker whose GPU fault restart gave up waiting for "stuck", and a _spawn that
+    fails, as under MPS, while the "attached" flag is set.
+    """
+    worker = _supervised(monkeypatch)
+    worker.policy = policy
+    worker.start_timeout = 0.2
+    stuck = FakeMember("stuck", ["0"])
+    coordinator = _GPUFaultCoordinator([worker, stuck])
+    worker._coordinator = coordinator
+    episode = _FaultEpisode([worker, stuck], None)
+    coordinator._episodes.append(episode)
+    worker._fault = episode
+    attached = threading.Event()
+    attached.set()
+    started = object()
+    starts = []
+
+    def spawn(spec, start_timeout, abort=()):
+        starts.append(attached.is_set())
+        if attached.is_set():
+            raise worker_module.WorkerStartError(spec.name, "MPS refused the client")
+        return started
+
+    monkeypatch.setattr(worker_module, "_spawn", spawn)
+    return worker, coordinator, episode, stuck, attached, started, starts
+
+
+def test_a_stuck_worker_does_not_use_up_the_restarts_of_the_others(monkeypatch, caplog):
+    policy = RestartPolicy(initial_delay=0.01, max_delay=0.02, max_restarts=1)
+    worker, coordinator, episode, stuck, attached, started, starts = (
+        _released_from_a_stuck_worker(monkeypatch, policy)
+    )
+    result = []
+    recovering = threading.Thread(
+        target=lambda: result.append(worker._recover(episode, 0)), daemon=True
+    )
+    recovering.start()
+
+    # Far more failed starts than max_restarts, and still trying.
+    wait_until(lambda: len(starts) >= 10, timeout=30.0)
+    assert not worker._gave_up and recovering.is_alive()
+    uncounted = [r for r in caplog.records if "without counting" in r.getMessage()]
+    assert uncounted and uncounted[-1].waiting_for == ["stuck"]
+    assert coordinator.busy()
+
+    # The stuck worker exits at last: MPS takes clients again.
+    attached.clear()
+    coordinator.wait_all_down(episode, stuck)
+
+    recovering.join(timeout=30.0)
+    assert not recovering.is_alive()
+    assert result == [(started, 0)]
+    assert worker._worker is started and not worker._gave_up
+    assert not coordinator.busy()
+
+
+def test_failed_starts_count_again_once_the_stuck_worker_is_gone(monkeypatch):
+    policy = RestartPolicy(initial_delay=0.01, max_delay=0.02, max_restarts=2)
+    worker, coordinator, episode, stuck, attached, started, starts = (
+        _released_from_a_stuck_worker(monkeypatch, policy)
+    )
+    result = []
+    recovering = threading.Thread(
+        target=lambda: result.append(worker._recover(episode, 0)), daemon=True
+    )
+    recovering.start()
+    wait_until(lambda: len(starts) >= 5, timeout=30.0)
+
+    # Gone, but the GPU still refuses the worker: the policy applies again.
+    coordinator.wait_all_down(episode, stuck)
+
+    recovering.join(timeout=30.0)
+    assert result == [(worker_module._STOPPED, 2)]
+    assert worker._gave_up

@@ -1507,7 +1507,7 @@ class _GPUFaultCoordinator:
         After timeout seconds it stops waiting and logs the workers still up: a
         process stuck in the driver after a fault may never exit, and the others
         must not wait for it forever. The episode stays open (not ready) until it
-        does exit.
+        does exit; still_up() tells which workers it waits for meanwhile.
         """
         deadline = None if timeout is None else time.monotonic() + timeout
         with self._cond:
@@ -1542,6 +1542,19 @@ class _GPUFaultCoordinator:
                 self._cond.wait(wait)
             self._close_if_done(episode)
             return episode
+
+    def still_up(self, episode: _FaultEpisode) -> Optional[List[str]]:
+        """
+        The names of the workers episode still waits for, or None once it is over
+        """
+        with self._cond:
+            episode = episode.current()
+            if episode.closed:
+                return None
+            waiting = sorted(
+                worker.spec.name for worker in episode.members - episode.down
+            )
+            return waiting or None
 
     def leave(self, member: "SupervisedWorker", episode=None) -> None:
         """
@@ -1603,6 +1616,12 @@ class SupervisedWorker:
     _GPUFaultCoordinator. Only the worker that hit the fault backs off; the others
     start again as soon as every worker on the GPU is gone. After a fault only NVML
     reported, nobody hit it: every worker backs off and counts against the policy.
+
+    A worker stuck in the driver may never exit. Past start_timeout the others start
+    again without it, but under MPS their starts are likely to fail until it is
+    gone: while it is still up, they back off without counting against
+    max_restarts, and each attempt logs the workers still up. Once it exits they
+    count again. The supervisor is not ready meanwhile.
     """
 
     def __init__(
@@ -1642,6 +1661,11 @@ class SupervisedWorker:
         self._monitor_exited = False
         # Set while a GPU fault or a stop is pending: it cuts a restart backoff.
         self._interrupt = threading.Event()
+        # The last GPU fault the worker restarted for, which may outlive the restart
+        # (a worker stuck on the GPU), and the uncounted restarts while it does.
+        # Only the monitor uses them.
+        self._last_fault: Optional[_FaultEpisode] = None
+        self._uncounted_restarts = 0
 
     @property
     def stopping(self) -> bool:
@@ -1988,7 +2012,21 @@ class SupervisedWorker:
         # nobody did: they all follow the policy, so a GPU that keeps failing ends
         # up given up on.
         forced = bool(episode.origins) and self not in episode.origins
+        self._last_fault = episode
         return self._restart(attempt, forced=forced)
+
+    def _stuck_on_gpu(self) -> Optional[List[str]]:
+        """
+        The workers that the last GPU fault still waits for: those left up past
+        start_timeout, e.g. stuck in the driver. None once it is over.
+        """
+        if self._last_fault is None:
+            return None
+        waiting = self._coordinator.still_up(self._last_fault)
+        if waiting is None:
+            self._last_fault = None
+            self._uncounted_restarts = 0
+        return waiting
 
     def _restart(self, attempt: int, forced: bool = False) -> Tuple[Any, int]:
         """
@@ -1997,11 +2035,26 @@ class SupervisedWorker:
         Returns the new worker, None if a GPU fault came meanwhile, or _STOPPED if
         the supervisor stopped or gave up; and the number of consecutive restarts
         so far. A forced restart (a neighbour's GPU fault) starts without waiting
-        and without counting, until a start fails.
+        and without counting, until a start fails. While a worker of the last GPU
+        fault is still up, restarts back off without counting: under MPS they are
+        likely to fail until it exits, and must not use up max_restarts meanwhile.
         """
         while True:
+            stuck = None if forced else self._stuck_on_gpu()
             if forced:
                 delay = 0.0
+            elif stuck is not None:
+                delay = self.policy.delay(self._uncounted_restarts)
+                self._uncounted_restarts += 1
+                _logger.error(
+                    "GPU fault restart: workers on the GPU are still up, restarting "
+                    "without counting it against the restart policy",
+                    extra={
+                        "predictor": self.spec.name,
+                        "waiting_for": stuck,
+                        "uncounted_restarts": self._uncounted_restarts,
+                    },
+                )
             else:
                 max_restarts = self.policy.max_restarts
                 if max_restarts is not None and attempt >= max_restarts:
