@@ -32,6 +32,7 @@ Key features include:
 ## Index
 
 - [Installation and Getting Started](#installation-and-getting-started)
+- [Multi-Model Serving and GPU Sharing](#multi-model-serving-and-gpu-sharing)
 - [CLI Reference](#cli-reference)
 - [Development](#development)
 - [Standard API Endpoints](#standard-api-endpoints)
@@ -457,6 +458,113 @@ print(f"Using Cogito version: {get_version()}")
 ```
 
 By using the SDK interface, you can seamlessly integrate your Cogito models into larger applications, batch processing workflows, or custom environments where a direct API call might not be optimal.
+
+---
+
+## Multi-Model Serving and GPU Sharing
+
+A single cogito application can serve several predictors, each with a fraction of a GPU. Each predictor runs in its own worker process, pinned to the GPU it is placed on and capped to its share of that GPU's memory and compute.
+
+### Index
+- [Config v2: Several Predictors](#config-v2-several-predictors)
+- [GPU Resources](#gpu-resources)
+- [Scheduling: Placing Predictors on GPUs](#scheduling-placing-predictors-on-gpus)
+- [Enforcement Modes](#enforcement-modes)
+- [Example: Two Predictors Sharing a GPU](#example-two-predictors-sharing-a-gpu)
+
+### Config v2: Several Predictors
+
+Config version 2 replaces the single `predictor` of version 1 with a `predictors` list. Version 1 configs keep working unchanged; version 2 is opt-in: generate one with `cogito-cli init --config-version 2` or write `config_version: 2` yourself.
+
+```yaml
+cogito:
+  predictors:
+  - name: classifier            # unique
+    class: classifier:Predictor # module:Class, as predictor in version 1
+    route:                      # optional, its path must be unique
+      name: Classify
+      description: Classify the sentiment of a text
+      path: /v1/classify
+      tags: [classify]
+    threads: 2                  # requests it runs at once (default: server.threads)
+    start_timeout: 300          # optional: seconds its worker may take to set up
+    resources:
+      gpus: 0.5
+      gpu_memory: 0.4
+      gpu_compute: 50
+  server:
+    # ... as in version 1
+config_version: 2
+```
+
+A config with a single predictor and no GPU resources runs it in process, as version 1 does. Several predictors, or any GPU resource, switch to **worker mode**: a gateway process serves one route per predictor and forwards each request to that predictor's worker. Routes, `start_timeout` and the per-predictor `/health-check` response are described in [Health Check Endpoint](#health-check-endpoint).
+
+To run one of the predictors outside the server, name it with `--predictor` in [`cogito-cli predict`](#predict) or `predictor=` in the [Predict Class](#predict-class). A predictor that declares GPU resources only runs under `cogito-cli run`.
+
+### GPU Resources
+
+`resources` declares what a predictor needs from the GPUs. Every field is optional:
+
+| Field | Values | Meaning |
+|-------|--------|---------|
+| `gpus` | `0` (default), a fraction in `(0, 1]`, or a positive integer | How many GPUs the predictor is placed on. `0` means no GPU constraint: the predictor is not placed and inherits the GPUs of the gateway. A fraction shares one GPU with other predictors; an integer `n` takes `n` whole GPUs. |
+| `gpu_memory` | a fraction in `(0, 1]` | The GPU memory (VRAM) cap, as a fraction of the device memory. It becomes a cap in bytes on the smallest device the worker sees (see [GPU Memory Limit](#gpu-memory-limit)). |
+| `gpu_compute` | a percentage, `1` to `100` | The share of the GPU's streaming multiprocessors (see [GPU Compute Share](#gpu-compute-share)). |
+
+`gpus` decides where a predictor runs; `gpu_memory` and `gpu_compute` cap it on every GPU it sees, so they also apply with `gpus: 0`. Placing two predictors with `gpus: 0.5` on one GPU does not cap them by itself: set `gpu_memory` and `gpu_compute` too.
+
+### Scheduling: Placing Predictors on GPUs
+
+At startup the gateway lists the GPUs it may use (see [GPU Inventory](#gpu-inventory)) and places every predictor with `gpus > 0` on them (`cogito.scheduler.allocate`). Each worker then starts with `CUDA_VISIBLE_DEVICES` set to its devices.
+
+- A fraction goes to a single GPU: it never spans two. The fractions placed on a GPU add up to at most `1`, computed exactly, so ten predictors of `0.1` fit one GPU.
+- An integer takes that many whole GPUs, the free ones with the lowest indices, and nothing else is placed on them.
+- Requests are placed whole GPUs first, then fractions, each from largest to smallest, ties in declaration order, so the same config on the same GPUs always gets the same placement.
+
+Two strategies choose the GPU for a fraction:
+
+- **`pack`** (default): the GPU with the least free capacity that still fits it, keeping whole GPUs free for later requests.
+- **`spread`**: the GPU with the most free capacity, spreading the predictors across GPUs.
+
+`cogito-cli run` always uses `pack`: the strategy cannot be set in `cogito.yaml`. `spread` is available through the Python API, `allocate(requests, inventory, strategy="spread")`.
+
+When a request does not fit, the application does not start and the error reports the requested and the free capacity, e.g. `Unable to place predictor 'classifier': it requests 0.5 GPU and no device has that much free.` This is also what a predictor with `gpus > 0` gets on a host without GPUs. Placement is a heuristic (bin-packing is NP-hard): a set of requests it rejects may still fit some other placement.
+
+### Enforcement Modes
+
+How strictly the caps hold depends on the host:
+
+- **CUDA MPS** (recommended when predictors share a GPU): start the MPS control daemon (`nvidia-cuda-mps-control -d`) before cogito. Each worker gets a hard memory cap (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`) and its compute share (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`, Volta and newer). Isolation is partial: every worker on a GPU shares the MPS server, so a fatal GPU fault in one predictor (e.g. an illegal memory access) can break the others. Cogito then restarts every worker on that GPU together; a worker that exits on its own is restarted with an exponential backoff.
+- **Without MPS** (degraded mode): the predictors are still placed, but the compute share is not enforced and the memory cap only applies to PyTorch's allocator (when `torch` is installed). Cogito logs `GPU limits are not enforced: CUDA MPS is not running (degraded mode)` once at startup, naming each affected predictor.
+- **MIG** (Multi-Instance GPU) placement, which would give each predictor full fault isolation, is not supported yet.
+
+A predictor that runs out of its memory cap gets a `PredictorOutOfMemoryError` (an HTTP 500 that names the predictor and its cap) without affecting the others: see [Degraded Mode and Out-of-Memory Errors](#degraded-mode-and-out-of-memory-errors). To check the caps on your GPU, see [Validating GPU Limits on a Real GPU](#validating-gpu-limits-on-a-real-gpu).
+
+### Example: Two Predictors Sharing a GPU
+
+[`examples/multi-model`](examples/multi-model) serves two predictors on one GPU, each with half of it (`gpus: 0.5`), 40% of its memory and 50% of its compute. Both are toy predictors with no model to download; their responses show the GPU their worker was placed on (`cuda_visible_devices`) and its compute share under MPS (`mps_active_thread_percentage`, empty without MPS).
+
+```bash
+pip install "cogito[gpu]"          # NVML, to list the GPUs
+nvidia-cuda-mps-control -d         # optional: enforce the caps
+cd examples/multi-model
+cogito-cli run
+```
+
+On a host without an NVIDIA GPU the application stops with the allocation error above; set `gpus: 0` on both predictors to try the example there. With no GPU to cap, `gpu_memory` is ignored with a warning (`No GPU to cap: gpu_memory is ignored`) and `gpu_compute` is not applied, so both predictors run on the CPU.
+
+```bash
+curl -s localhost:8000/health-check
+# {"status":"OK","predictors":{"classifier":"ready","embedder":"ready"}}
+
+curl -s -X POST localhost:8000/v1/classify \
+  -H 'Content-Type: application/json' -d '{"text": "I love this great product"}'
+# {..., "result": {"label": "positive", "score": 0.4, "cuda_visible_devices": "0", "mps_active_thread_percentage": "50"}}
+
+curl -s -X POST localhost:8000/v1/embed \
+  -H 'Content-Type: application/json' -d '{"text": "hello"}'
+# {..., "result": {"embedding": [...], "cuda_visible_devices": "0", "mps_active_thread_percentage": "50"}}
+```
 
 ---
 
