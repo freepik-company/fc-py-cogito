@@ -1,14 +1,24 @@
 import asyncio
 import json
+import logging
+import multiprocessing
 import sys
 import textwrap
+import time
 
 import pytest
 
-from cogito.core import worker
-from cogito.core.app import Application
+from cogito.core import gateway, worker
+from cogito.core.app import Application, _paths_may_overlap
 from cogito.core.config.file import ConfigFile
-from cogito.core.exceptions import WorkerModeRequiredError
+from cogito.core.exceptions import (
+    WorkerPredictionError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
+from cogito.gpu import GPUDevice, GPUInventory
+
+GB = 1024**3
 
 OOM_PREDICTOR = textwrap.dedent(
     """
@@ -229,15 +239,467 @@ def test_v2_single_predictor_route_runs_its_threads_at_once(
 
 
 @pytest.mark.parametrize(
-    "resources",
+    "resources, devices",
     [
-        "resources: {gpus: 1}",
-        "resources: {gpu_memory: 0.5}",
-        "resources: {gpu_compute: 50}",
+        ("resources: {gpus: 1}", "0"),
+        ("resources: {gpu_memory: 0.5}", "0"),
+        ("resources: {gpu_compute: 50}", "0"),
     ],
 )
-def test_v2_predictor_with_gpu_resources_is_not_run_in_process(
-    tmp_path, echo_predictor, no_workers, resources
+def test_v2_predictor_with_gpu_resources_runs_in_a_worker_on_its_route(
+    tmp_path, echo_predictor, monkeypatch, resources, devices
 ):
-    with pytest.raises(WorkerModeRequiredError):
-        Application(write_v2_config(tmp_path, resources))
+    monkeypatch.setattr(
+        gateway,
+        "gpu_inventory",
+        lambda: GPUInventory(
+            devices=(GPUDevice(index=0, uuid="GPU-0", name="A100", total_memory=GB),)
+        ),
+    )
+
+    application = Application(write_v2_config(tmp_path, resources))
+
+    assert application.supervisor is not None
+    assert application.map_model_to_instance == {}
+    assert application.supervisor["echo"].spec.cuda_visible_devices == devices
+    assert "/v1/echo" in application.app.openapi()["paths"]
+
+
+UPPER_PREDICTOR = textwrap.dedent(
+    """
+    class Predictor:
+        def setup(self):
+            pass
+
+        def predict(self, text: str) -> str:
+            return text.upper()
+    """
+)
+
+TIMES_PREDICTOR = textwrap.dedent(
+    """
+    import asyncio
+    import os
+
+
+    class Predictor:
+        async def setup(self):
+            # Blocks until the test lets it finish, when it sets a release file.
+            release = os.environ.get("COGITO_TEST_RELEASE_SETUP")
+            while release and not os.path.exists(release):
+                await asyncio.sleep(0.02)
+
+        async def predict(self, value: int, times: int = 2) -> int:
+            return value * times
+    """
+)
+
+BROKEN_PREDICTOR = textwrap.dedent(
+    """
+    class Predictor:
+        def setup(self):
+            raise RuntimeError("no weights")
+
+        def predict(self, value: int) -> int:
+            return value
+    """
+)
+
+V2_MULTI_CONFIG = textwrap.dedent(
+    """
+    config_version: 2
+    cogito:
+      trainer: train:Trainer
+      server:
+        name: Multi
+        description: Two predictors
+        version: 0.1.0
+        fastapi: {{host: 127.0.0.1, port: 8000}}
+        cache_dir: {cache_dir}
+        readiness_file: {cache_dir}/readiness.lock
+        return_traceback_on_response: {return_traceback}
+      predictors:
+        - name: upper
+          class: {upper}:Predictor
+          route: {{name: Upper, description: Upper case, path: "{upper_path}"}}
+          threads: 2
+        - name: times
+          class: {times}:Predictor{times_fields}
+    """
+)
+
+
+@pytest.fixture
+def two_predictors(tmp_path, monkeypatch):
+    """A v2 config with two predictors, both classes named Predictor."""
+    for module, source in {
+        "cogito_app_upper_predictor": UPPER_PREDICTOR,
+        "cogito_app_times_predictor": TIMES_PREDICTOR,
+        "cogito_app_broken_predictor": BROKEN_PREDICTOR,
+    }.items():
+        (tmp_path / f"{module}.py").write_text(source)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    def write(
+        times="cogito_app_times_predictor",
+        return_traceback=False,
+        upper_path="/v1/upper",
+        times_fields="",
+    ):
+        config_path = tmp_path / "cogito.yaml"
+        config_path.write_text(
+            V2_MULTI_CONFIG.format(
+                cache_dir=tmp_path,
+                upper="cogito_app_upper_predictor",
+                times=times,
+                return_traceback=str(return_traceback).lower(),
+                upper_path=upper_path,
+                times_fields=textwrap.indent(times_fields, " " * 6),
+            )
+        )
+        return str(config_path)
+
+    return write
+
+
+async def get(app, path):
+    """GET path through the whole ASGI app, see post()."""
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [],
+        "client": ("test", 1),
+        "server": ("test", 80),
+    }
+    sent = []
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+    [start] = [m for m in sent if m["type"] == "http.response.start"]
+    return start["status"], json.loads(
+        b"".join(m.get("body", b"") for m in sent if m["type"] == "http.response.body")
+    )
+
+
+def assert_no_worker_left():
+    assert not multiprocessing.active_children()
+
+
+def test_worker_mode_shows_one_route_per_predictor_in_openapi(two_predictors):
+    application = Application(two_predictors())
+    schema = application.app.openapi()
+
+    # The predictor without a route gets the path cogito init proposes.
+    assert {path for path in schema["paths"] if path.startswith("/v1/")} == {
+        "/v1/upper",
+        "/v1/times",
+    }
+    upper = schema["paths"]["/v1/upper"]["post"]
+    times = schema["paths"]["/v1/times"]["post"]
+    request_refs = {
+        operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+        for operation in (upper, times)
+    }
+    assert request_refs == {
+        "#/components/schemas/upperRequest",
+        "#/components/schemas/timesRequest",
+    }
+    schemas = schema["components"]["schemas"]
+    assert set(schemas["upperRequest"]["properties"]) == {"text"}
+    assert set(schemas["timesRequest"]["properties"]) == {"value", "times"}
+    assert schemas["upperResponse"]["properties"]["result"]["type"] == "string"
+    assert schemas["timesResponse"]["properties"]["result"]["type"] == "integer"
+
+
+@pytest.mark.parametrize(
+    "upper_path",
+    [
+        "/v1/{kind}",
+        "/v1/{kind}/",
+        "/{path:path}",
+        "/v1/{kind:path}",
+        "/{version}/times",
+        "/{version}/{kind}",
+    ],
+)
+def test_routes_that_overlap_are_rejected(two_predictors, upper_path):
+    # times gets /v1/times, which upper's path would also match.
+    with pytest.raises(ValueError, match="'upper'.*'times'.*overlap"):
+        Application(two_predictors(upper_path=upper_path))
+
+
+@pytest.mark.parametrize(
+    "first, second, overlap",
+    [
+        # alepalma91: both take '/v1/sdxl/predict'.
+        ("/v1/{model}/predict", "/v1/sdxl/{action}", True),
+        # ivanmunozruiz: both take '/v1/times'.
+        ("/{a}/times", "/v1/{b}", True),
+        # vbuenog and ivanmunozruiz: typed convertors, both take '/v1/1'.
+        ("/v1/{id:int}", "/v1/{n:int}", True),
+        ("/v1/{id:float}", "/v1/{n:float}", True),
+        ("/v1/{id:uuid}", "/v1/{n:uuid}", True),
+        # Convertor types are not compared.
+        ("/v1/{id:int}", "/v1/sdxl", True),
+        ("/v1/{rest:path}", "/v1/sdxl/predict", True),
+        ("/v1/{rest:path}", "/v1", True),
+        ("/v1/{model}", "/v2/{model}", False),
+        ("/v1/{model}", "/v1/{model}/predict", False),
+        ("/v1/sdxl", "/v1/flux", False),
+        ("/", "/v1/sdxl", False),
+    ],
+)
+def test_paths_overlap_when_a_request_could_match_both(first, second, overlap):
+    assert _paths_may_overlap(first, second) is overlap
+    assert _paths_may_overlap(second, first) is overlap
+
+
+def test_routes_that_only_share_a_prefix_are_accepted(two_predictors):
+    application = Application(two_predictors(upper_path="/v1/{kind}/upper"))
+
+    assert "/v1/{kind}/upper" in application.app.openapi()["paths"]
+
+
+def test_predictors_start_without_a_limit_unless_they_set_start_timeout(
+    two_predictors,
+):
+    application = Application(two_predictors(times_fields="\nstart_timeout: 900"))
+
+    assert application.supervisor["upper"].start_timeout is None
+    assert application.supervisor["times"].start_timeout == 900
+
+
+def test_each_route_runs_in_the_worker_of_its_predictor(two_predictors):
+    application = Application(two_predictors())
+    app = application.app
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            return (
+                await post(app, "/v1/upper", {"text": "abc"}),
+                await post(app, "/v1/times", {"value": 3, "times": 4}),
+                await get(app, "/health-check"),
+            )
+
+    (upper_status, upper), (times_status, times), health = asyncio.run(scenario())
+
+    assert (upper_status, json.loads(upper)["result"]) == (200, "ABC")
+    assert (times_status, json.loads(times)["result"]) == (200, 12)
+    assert health == (
+        200,
+        {"status": "OK", "predictors": {"upper": "ready", "times": "ready"}},
+    )
+    assert application.map_model_to_instance == {}
+    assert_no_worker_left()
+
+
+def test_health_check_is_503_until_every_predictor_is_set_up(
+    two_predictors, tmp_path, monkeypatch
+):
+    release = tmp_path / "release-setup"
+    monkeypatch.setenv("COGITO_TEST_RELEASE_SETUP", str(release))
+    application = Application(two_predictors())
+    app = application.app
+    readiness_file = tmp_path / "readiness.lock"
+
+    async def scenario():
+        before = await get(app, "/health-check")
+        context = app.router.lifespan_context(app)
+        startup = asyncio.create_task(context.__aenter__())
+        # Until upper is up: times blocks in setup() for as long as the test wants.
+        deadline = time.monotonic() + 60
+        while not application.supervisor["upper"].is_available():
+            assert time.monotonic() < deadline, "upper did not start"
+            await asyncio.sleep(0.02)
+        during = await get(app, "/health-check")
+        file_during = readiness_file.exists()
+        release.touch()
+        await startup
+        try:
+            after = await get(app, "/health-check")
+        finally:
+            await context.__aexit__(None, None, None)
+        return before, during, file_during, after
+
+    before, during, file_during, after = asyncio.run(scenario())
+
+    assert before == (
+        503,
+        {
+            "status": "ERROR",
+            "message": "Service is not ready",
+            "predictors": {"upper": "unavailable", "times": "unavailable"},
+        },
+    )
+    assert during[0] == 503
+    assert during[1]["predictors"]["times"] == "unavailable"
+    assert not file_during
+    assert after == (
+        200,
+        {"status": "OK", "predictors": {"upper": "ready", "times": "ready"}},
+    )
+    assert not readiness_file.exists()
+    assert_no_worker_left()
+
+
+def test_health_check_is_503_while_a_predictor_is_down(two_predictors):
+    application = Application(two_predictors())
+    app = application.app
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            ready = await get(app, "/health-check")
+            worker = application.supervisor["times"]
+            # As if it were restarting: no worker to send requests to.
+            worker.is_available = lambda: False
+            down = await get(app, "/health-check")
+            del worker.is_available
+            return ready, down, await get(app, "/health-check")
+
+    ready, down, back = asyncio.run(scenario())
+
+    assert ready[0] == 200
+    assert down == (
+        503,
+        {
+            "status": "ERROR",
+            "message": "Service is not ready",
+            "predictors": {"upper": "ready", "times": "unavailable"},
+        },
+    )
+    assert back[0] == 200
+    assert_no_worker_left()
+
+
+def test_a_predictor_failing_setup_stops_the_application(two_predictors, tmp_path):
+    app = Application(two_predictors(times="cogito_app_broken_predictor")).app
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            pass
+
+    with pytest.raises(SystemExit):
+        asyncio.run(scenario())
+    assert not (tmp_path / "readiness.lock").exists()
+    assert_no_worker_left()
+
+
+def test_a_shutdown_while_a_predictor_is_setting_up_leaves_no_worker(
+    two_predictors, tmp_path, monkeypatch
+):
+    # Never released: times stays in setup() until the shutdown.
+    monkeypatch.setenv("COGITO_TEST_RELEASE_SETUP", str(tmp_path / "never"))
+    application = Application(two_predictors())
+    app = application.app
+
+    async def scenario():
+        context = app.router.lifespan_context(app)
+        startup = asyncio.create_task(context.__aenter__())
+        deadline = time.monotonic() + 60
+        while not application.supervisor["upper"].is_available():
+            assert time.monotonic() < deadline, "upper did not start"
+            await asyncio.sleep(0.02)
+        # What uvicorn does on SIGTERM during startup.
+        startup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await startup
+        return time.monotonic()
+
+    cancelled = asyncio.run(scenario())
+
+    # At once, not when the start of times gives up (start_timeout).
+    assert time.monotonic() - cancelled < 30
+    assert not (tmp_path / "readiness.lock").exists()
+    assert_no_worker_left()
+
+
+@pytest.mark.parametrize(
+    "error, status",
+    [
+        (WorkerUnavailableError("upper", "worker is restarting"), 503),
+        (WorkerTimeoutError("upper", 5), 504),
+    ],
+)
+def test_worker_errors_reach_their_handlers(two_predictors, error, status):
+    application = Application(two_predictors())
+
+    async def predict(inputs, timeout=None):
+        raise error
+
+    application.supervisor["upper"].predict = predict
+
+    response_status, body = asyncio.run(
+        post(application.app, "/v1/upper", {"text": "a"})
+    )
+
+    assert response_status == status
+    assert json.loads(body) == {"detail": str(error)}
+
+
+def test_worker_route_runs_its_threads_at_once(two_predictors):
+    application = Application(two_predictors())
+    app = application.app
+
+    async def scenario():
+        release = asyncio.Event()
+
+        async def predict(inputs, timeout=None):
+            await release.wait()
+            return inputs["text"]
+
+        application.supervisor["upper"].predict = predict
+        busy = [
+            asyncio.create_task(post(app, "/v1/upper", {"text": str(n)}))
+            for n in range(2)
+        ]
+        for _ in range(20):
+            await asyncio.sleep(0)
+        # upper declares threads: 2, so a third call is turned away.
+        rejected = await post(app, "/v1/upper", {"text": "2"})
+        release.set()
+        return rejected, await asyncio.gather(*busy)
+
+    (rejected_status, _), served = asyncio.run(scenario())
+
+    assert rejected_status == 429
+    assert [status for status, _ in served] == [200, 200]
+
+
+@pytest.mark.parametrize("return_traceback", [False, True])
+def test_a_predictor_error_in_a_worker_is_answered_as_in_process(
+    two_predictors, return_traceback, caplog
+):
+    application = Application(two_predictors(return_traceback=return_traceback))
+
+    async def predict(inputs, timeout=None):
+        raise WorkerPredictionError(
+            "upper", "division by zero", "Traceback (in the worker)"
+        )
+
+    application.supervisor["upper"].predict = predict
+
+    with caplog.at_level(logging.ERROR):
+        status, body = asyncio.run(post(application.app, "/v1/upper", {"text": "a"}))
+
+    # Whatever the response says, the log has the worker's traceback.
+    [record] = [r for r in caplog.records if "invocation failed" in r.message]
+    assert "division by zero" in record.getMessage()
+    assert "Traceback (in the worker)" in record.getMessage()
+    assert record.exc_info is None
+    assert status == 500
+    expected = {"message": "division by zero"}
+    if return_traceback:
+        expected["traceback"] = "Traceback (in the worker)"
+    assert json.loads(body) == expected

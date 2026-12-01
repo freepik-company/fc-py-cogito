@@ -26,6 +26,9 @@ from cogito.core.exceptions import (
     NoThreadsAvailableError,
     BadRequestError,
     PredictorOutOfMemoryError,
+    WorkerPredictionError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
 )
 from cogito.core.metrics import inference_duration_histogram
 from cogito.core.model_store import download_gcp_model, download_huggingface_model
@@ -67,14 +70,19 @@ def instance_class(class_path) -> Any:
     return instance
 
 
-def get_predictor_handler_return_type(predictor: BasePredictor):
-    """This method returns the type of the output of the predictor.predict method"""
+def get_predictor_handler_return_type(
+    predictor: BasePredictor, name: Optional[str] = None
+):
+    """This method returns the type of the output of the predictor.predict method
+
+    The response model is named after name, the predictor's class name by default.
+    """
     # Get the return type of the predictor.predict method
     return_type = predictor.predict.__annotations__.get("return", Any)
 
     # Create a new dynamic type based on ResultResponse, with the correct module and annotated field
     return_class = type(
-        f"{predictor.__class__.__name__}Response",
+        f"{name or predictor.__class__.__name__}Response",
         (ResultResponse,),
         {
             "__annotations__": {
@@ -121,9 +129,28 @@ def wrap_handler(
                         end_time * 1000, {"predictor": class_name, "async": True}
                     )
                     # todo Count successful requests
-                except (BadRequestError, PredictorOutOfMemoryError):
+                except (
+                    BadRequestError,
+                    PredictorOutOfMemoryError,
+                    WorkerTimeoutError,
+                    WorkerUnavailableError,
+                ):
                     # Answered by their exception handlers.
                     raise
+                except WorkerPredictionError as e:
+                    # Failed in a worker: answer as in process, with the
+                    # predictor's own message and traceback. Logged with the
+                    # worker's traceback: the one here only shows the forward.
+                    logging.error(
+                        "predictor handler invocation failed: %s\n%s",
+                        e.message,
+                        e.traceback or "(no traceback from the worker)",
+                        extra={"predictor": e.predictor},
+                    )
+                    return ErrorResponse(
+                        message=e.message,
+                        traceback=e.traceback if return_traceback else None,
+                    ).to_json_response()
                 except Exception as e:
                     logging.exception("predictor handler invocation failed")
                     # todo Count failed requests
@@ -166,7 +193,12 @@ def wrap_handler(
                         end_time * 1000, {"predictor": class_name, "async": False}
                     )
                     # todo Count successful requests
-                except (BadRequestError, PredictorOutOfMemoryError):
+                except (
+                    BadRequestError,
+                    PredictorOutOfMemoryError,
+                    WorkerTimeoutError,
+                    WorkerUnavailableError,
+                ):
                     # Answered by their exception handlers.
                     raise
                 except Exception as e:

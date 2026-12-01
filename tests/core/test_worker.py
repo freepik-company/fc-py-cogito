@@ -1997,6 +1997,30 @@ def test_workers_ignore_sigint(supervision_path, supervised):
     assert worker.restarts == 0
 
 
+def test_a_worker_without_start_timeout_waits_as_long_as_setup_takes(
+    predictors_path, workers
+):
+    spec = WorkerSpec(name="toy", class_path="cogito_toy_predictor:Predictor")
+
+    worker = spawn_worker(spec, start_timeout=None)
+    workers.append(worker)
+
+    assert worker.handshake["status"] == "ready"
+
+
+def test_supervisor_start_timeouts_override_the_default_per_predictor():
+    specs = [
+        WorkerSpec(name=name, class_path="cogito_toy_predictor:Predictor")
+        for name in ("sdxl", "clip", "flux")
+    ]
+
+    supervisor = WorkerSupervisor(
+        specs, start_timeout=30.0, start_timeouts={"sdxl": 600.0, "clip": None}
+    )
+
+    assert [worker.start_timeout for worker in supervisor] == [600.0, None, 30.0]
+
+
 def test_supervisor_rejects_duplicated_predictor_names():
     spec = WorkerSpec(name="toy", class_path="cogito_toy_predictor:Predictor")
 

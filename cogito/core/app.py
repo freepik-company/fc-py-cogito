@@ -1,10 +1,12 @@
 import asyncio
 import inspect
+import itertools
 import logging
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
-from typing import Any, Dict, Union
+from typing import Any, Dict, List, Optional, Union
 
 import uvicorn
 from fastapi import FastAPI
@@ -20,6 +22,7 @@ from cogito.api.responses import (
     BadRequestResponse,
 )
 from cogito.core.config import ConfigFile
+from cogito.core.config.v2.route import RouteConfig
 from cogito.core.exceptioin_handlers import (
     bad_request_exception_handler,
     predictor_out_of_memory_exception_handler,
@@ -34,9 +37,15 @@ from cogito.core.exceptions import (
     NoThreadsAvailableError,
     PredictorOutOfMemoryError,
     SetupError,
-    WorkerModeRequiredError,
+    WorkerStartError,
     WorkerTimeoutError,
     WorkerUnavailableError,
+)
+from cogito.core.gateway import (
+    build_worker_specs,
+    forward_to_worker,
+    load_predictor_class,
+    predictor_threads,
 )
 from cogito.core.logging import get_logger
 from cogito.core.models import BasePredictor
@@ -47,6 +56,7 @@ from cogito.core.utils import (
     wrap_handler,
     readiness_context,
 )
+from cogito.core.worker import WorkerSupervisor
 
 
 class Application:
@@ -70,8 +80,20 @@ class Application:
             )
             self.config = ConfigFile.default()
 
+        # Worker mode: each predictor runs in its own worker process, and this
+        # one is the gateway that routes requests to them.
+        self.supervisor: Optional[WorkerSupervisor] = None
         if not self.config.cogito.runs_in_process:
-            raise WorkerModeRequiredError()
+            self.supervisor = WorkerSupervisor(
+                build_worker_specs(self.config),
+                # No limit unless the predictor sets one: in process, setup()
+                # runs for as long as it takes.
+                start_timeout=None,
+                start_timeouts={
+                    predictor.name: predictor.get_start_timeout
+                    for predictor in self.config.cogito.get_predictors
+                },
+            )
 
         if self.config.cogito.get_server_cache_dir:
             os.environ["HF_HOME"] = self.config.cogito.get_server_cache_dir
@@ -93,8 +115,26 @@ class Application:
                 )
                 sys.exit(1)
 
-            with readiness_context(self.config.cogito.get_server_readiness_file):
-                yield
+            # One try for the start too: a shutdown while a predictor is still
+            # loading cancels the await, and stop() then aborts the start in its
+            # thread, so no worker outlives the gateway.
+            try:
+                if self.supervisor is not None:
+                    try:
+                        # Returns once every predictor is loaded and set up.
+                        await asyncio.to_thread(self.supervisor.start)
+                    except WorkerStartError as e:
+                        self._logger.critical(
+                            "Unable to start application",
+                            extra={"predictor": e.predictor, "error": e.detail},
+                        )
+                        sys.exit(1)
+
+                with readiness_context(self.config.cogito.get_server_readiness_file):
+                    yield
+            finally:
+                if self.supervisor is not None:
+                    await asyncio.to_thread(self.supervisor.stop)
 
         self.app = FastAPI(
             title=self.config.cogito.get_server_name,
@@ -111,8 +151,32 @@ class Application:
 
         self._set_default_routes()
 
-        map_route_to_model: Dict[str, str] = {}
         self.map_model_to_instance: Dict[str, BasePredictor] = {}
+        if self.supervisor is None:
+            self._add_in_process_route()
+        else:
+            self._add_worker_routes()
+
+        self.app.add_exception_handler(BadRequestError, bad_request_exception_handler)
+        self.app.add_exception_handler(
+            RequestValidationError, validation_exception_handler
+        )
+        self.app.add_exception_handler(
+            NoThreadsAvailableError, too_many_requests_exception_handler
+        )
+        self.app.add_exception_handler(
+            WorkerTimeoutError, worker_timeout_exception_handler
+        )
+        self.app.add_exception_handler(
+            WorkerUnavailableError, worker_unavailable_exception_handler
+        )
+        self.app.add_exception_handler(
+            PredictorOutOfMemoryError, predictor_out_of_memory_exception_handler
+        )
+
+    def _add_in_process_route(self) -> None:
+        """The route of the single predictor, run in this process"""
+        map_route_to_model: Dict[str, str] = {}
 
         route = self.config.cogito.get_route
         route_path = self.config.cogito.get_route_path
@@ -159,33 +223,89 @@ class Application:
             },
         )
 
-        self.app.add_exception_handler(BadRequestError, bad_request_exception_handler)
-        self.app.add_exception_handler(
-            RequestValidationError, validation_exception_handler
-        )
-        self.app.add_exception_handler(
-            NoThreadsAvailableError, too_many_requests_exception_handler
-        )
-        self.app.add_exception_handler(
-            WorkerTimeoutError, worker_timeout_exception_handler
-        )
-        self.app.add_exception_handler(
-            WorkerUnavailableError, worker_unavailable_exception_handler
-        )
-        self.app.add_exception_handler(
-            PredictorOutOfMemoryError, predictor_out_of_memory_exception_handler
-        )
+    def _add_worker_routes(self) -> None:
+        """One route per predictor, run in the worker of its predictor"""
+        predictors = self.config.cogito.get_predictors
+        paths = {
+            predictor.get_route_path.rstrip("/") or "/"
+            for predictor in predictors
+            if predictor.get_route_path is not None
+        }
+        routes = []
+        for predictor in predictors:
+            # A single predictor keeps the route it gets in process.
+            route = (
+                self.config.cogito.get_route
+                if len(predictors) == 1
+                else predictor.get_route
+            )
+            if route is None:
+                # The path cogito init proposes for a predictor after the first.
+                path = f"/v1/{predictor.name}"
+                if path in paths:
+                    raise ValueError(
+                        f"predictor '{predictor.name}' declares no route and its "
+                        f"default path '{path}' is already taken"
+                    )
+                paths.add(path)
+                route = RouteConfig(
+                    name=predictor.name,
+                    description=f"Make a prediction with {predictor.name}",
+                    path=path,
+                    tags=[],
+                )
+            routes.append((predictor, route))
+        _reject_overlapping_routes(routes)
+
+        for predictor, route in routes:
+            self._logger.info(
+                "Adding route",
+                extra={"route": route, "predictor": predictor.name},
+            )
+            predictor_class = load_predictor_class(predictor.get_class)
+            response_model = get_predictor_handler_return_type(
+                predictor_class, name=predictor.name
+            )
+            handler = wrap_handler(
+                # Models and metrics are named after the predictor, not its
+                # class: two predictors may share a class name.
+                descriptor=f"{predictor.get_class.split(':')[0]}:{predictor.name}",
+                original_handler=forward_to_worker(
+                    self.supervisor, predictor.name, predictor_class
+                ),
+                semaphore=asyncio.Semaphore(predictor_threads(self.config, predictor)),
+                response_model=response_model,
+                config=self.config,
+            )
+
+            self.app.add_api_route(
+                route.path,
+                handler,
+                methods=["POST"],
+                name=route.name,
+                description=route.description,
+                tags=route.tags,
+                response_model=response_model,
+                responses={
+                    500: {"model": ErrorResponse},
+                    400: {"model": BadRequestResponse},
+                },
+            )
 
     def _set_default_routes(self) -> None:
         """Include default routes"""
         self.app.add_api_route(
             "/health-check",
-            create_health_check_handler(self.config.cogito.get_server_readiness_file),
+            create_health_check_handler(
+                self.config.cogito.get_server_readiness_file, self.supervisor
+            ),
             methods=["GET"],
             name="health_check",
             description=(
                 "Health check endpoint. Returns 200 while the readiness file "
-                "exists and contains the readiness sentinel, 503 otherwise."
+                "exists and contains the readiness sentinel and, in worker mode, "
+                "the worker of every predictor is running; 503 otherwise. In "
+                "worker mode the response lists the state of each predictor."
             ),
             tags=["health"],
             responses={
@@ -242,3 +362,55 @@ class Application:
     @classmethod
     def _get_default_logger(cls):
         return get_logger("cogito.app")
+
+
+def _reject_overlapping_routes(routes) -> None:
+    """
+    Raise ValueError if a request could match the route of two predictors: only
+    the first would ever get it. '/v1/{model}' takes '/v1/sdxl', and
+    '/v1/{model}/predict' and '/v1/sdxl/{action}' both take '/v1/sdxl/predict'.
+    Equal paths are already rejected by the config.
+
+    A parameter takes any segment and a path convertor everything after it,
+    whatever their convertors: '/v1/{id:int}' and '/v1/sdxl' are rejected too.
+    """
+    for (first, first_route), (second, second_route) in itertools.combinations(
+        routes, 2
+    ):
+        if _paths_may_overlap(first_route.path, second_route.path):
+            raise ValueError(
+                f"routes of predictors '{first.name}' ({first_route.path}) "
+                f"and '{second.name}' ({second_route.path}) overlap"
+            )
+
+
+def _segments(path: str) -> List[str]:
+    # '/v1/sdxl' and '/v1/sdxl/' reach the same handler.
+    stripped = path.strip("/")
+    return stripped.split("/") if stripped else []
+
+
+def _paths_may_overlap(a: str, b: str) -> bool:
+    """Whether some request path matches both route paths, segment by segment"""
+    a_segments, b_segments = _segments(a), _segments(b)
+    for index in range(max(len(a_segments), len(b_segments))):
+        a_segment = a_segments[index] if index < len(a_segments) else None
+        b_segment = b_segments[index] if index < len(b_segments) else None
+        # A path convertor takes the rest of the request path, '/' included.
+        if any(
+            segment is not None and re.search(r"{[^}]*:path}", segment)
+            for segment in (a_segment, b_segment)
+        ):
+            return True
+        if a_segment is None or b_segment is None:
+            return False
+        if not _segments_may_overlap(a_segment, b_segment):
+            return False
+    return True
+
+
+def _segments_may_overlap(a: str, b: str) -> bool:
+    # A segment with a parameter may take any segment, whatever its convertor.
+    if "{" in a or "{" in b:
+        return True
+    return a == b

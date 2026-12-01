@@ -1009,6 +1009,14 @@ When you deploy a Cogito application as a RESTful API, several standard endpoint
     "message": "Service is not ready"
   }
   ```
+- **Worker mode** (a config v2 with several predictors, or with GPU resources): each predictor runs in its own worker process and is served on its own POST route. A single predictor keeps the route it gets in process (its `route`, else `server.route`, else `/v1/predict`). With several, each one is served on its `route.path`, or on `/v1/<name>` when it declares none (`server.route` no longer applies), and routes that a request could match twice (e.g. `/v1/{model}` and `/v1/sdxl`, or `/v1/{model}/predict` and `/v1/sdxl/{action}`) are rejected at startup: a path parameter is taken to match any segment whatever its convertor, and a `{name:path}` parameter everything after it. The gateway imports each predictor module to read the signature of its `predict()`, so keep heavy work (loading weights, initialising CUDA) in `setup()`, which only runs in the worker; workers are spawned, so nothing the gateway initialises leaks into them. A worker may take as long as its `setup()` needs, as in process; set `start_timeout` (seconds) on a predictor to stop the application when its worker is not set up in time (restarts get the same limit). `/health-check` returns `200` only while the readiness file is ready **and** the worker of every predictor is running, so it also returns `503` while a worker restarts. Both responses list the state of each predictor:
+  ```json
+  {
+    "status": "ERROR",
+    "message": "Service is not ready",
+    "predictors": {"sdxl": "ready", "upscaler": "unavailable"}
+  }
+  ```
 - **Usage**: Commonly used by container orchestration systems (like Kubernetes) for liveness and readiness probes. Note that this endpoint reflects the application's *readiness*, not just process liveness — see the warning under [Kubernetes Integration](#kubernetes-integration) before wiring it to a liveness probe.
 
 ##### Kubernetes Integration
@@ -1078,7 +1086,7 @@ The health endpoint can be used to configure Kubernetes probes for proper contai
 The `readiness_file` parameter in your `cogito.yaml` (e.g., `/tmp/cogito-readiness.lock`) provides an additional mechanism to control when your service is considered ready:
 
 **How it works**:
-   - Cogito automatically creates this file, with the content `ready`, once your predictor's `setup()` method has finished — i.e. once the model is fully loaded
+   - Cogito automatically creates this file, with the content `ready`, once your predictor's `setup()` method has finished — i.e. once the model is fully loaded. In worker mode, once the `setup()` of every predictor has finished
    - The file is removed automatically when the application shuts down
    - `GET /health-check` returns `200 OK` while the file exists and contains `ready`, and `503 Service Unavailable` otherwise
    - Kubernetes (or any orchestrator) can check this file's *content* directly (e.g. `grep -qx ready <file>`) or indirectly through the `/health-check` endpoint — a plain existence check (`test -f`) is **not** equivalent and can report ready when `/health-check` correctly reports `503` (e.g. if the file was created with `touch` instead of the expected content)

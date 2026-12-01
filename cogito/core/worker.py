@@ -1037,10 +1037,12 @@ def _spawn_environ(env: Dict[str, str]) -> Iterator[None]:
                     os.environ[key] = value
 
 
-def spawn_worker(spec: WorkerSpec, start_timeout: float = 120.0) -> PredictorWorker:
+def spawn_worker(
+    spec: WorkerSpec, start_timeout: Optional[float] = 120.0
+) -> PredictorWorker:
     """
     Start a worker process for a predictor and wait until the predictor is loaded
-    and set up.
+    and set up, for at most start_timeout seconds (None waits as long as it takes).
 
     The worker starts with its env already applied, and the predictor is imported
     and its setup() run only inside the worker.
@@ -1049,13 +1051,19 @@ def spawn_worker(spec: WorkerSpec, start_timeout: float = 120.0) -> PredictorWor
     return _spawn(spec, start_timeout)
 
 
+# How long a worker may take to start when nothing says otherwise.
+_DEFAULT_START_TIMEOUT = 120.0
+
+
 class _SpawnAborted(Exception):
     """The start of a worker was abandoned: its supervisor is stopping, or a GPU
     fault restarts it"""
 
 
 def _spawn(
-    spec: WorkerSpec, start_timeout: float, abort: Sequence[Connection] = ()
+    spec: WorkerSpec,
+    start_timeout: Optional[float],
+    abort: Sequence[Connection] = (),
 ) -> PredictorWorker:
     """
     spawn_worker, giving up as soon as any connection in abort becomes readable.
@@ -1080,7 +1088,7 @@ def _spawn(
     child_conn.close()
 
     try:
-        deadline = time.monotonic() + start_timeout
+        deadline = None if start_timeout is None else time.monotonic() + start_timeout
         ready = wait([parent_conn] + list(abort), start_timeout)
         if parent_conn not in ready and ready:
             raise _SpawnAborted()
@@ -1139,8 +1147,8 @@ def _recv_handshake(
     conn: Connection,
     process: multiprocessing.process.BaseProcess,
     abort: Sequence[Connection],
-    deadline: float,
-    start_timeout: float,
+    deadline: Optional[float],
+    start_timeout: Optional[float],
 ) -> Any:
     """
     conn.recv(), still giving up on abort or at the deadline.
@@ -1153,7 +1161,7 @@ def _recv_handshake(
     outcome: List[str] = []
 
     def guard() -> None:
-        remaining = max(deadline - time.monotonic(), 0)
+        remaining = None if deadline is None else max(deadline - time.monotonic(), 0)
         ready = wait([done_reader] + list(abort), remaining)
         if done_reader not in ready:
             outcome.append("aborted" if ready else "timed out")
@@ -1601,7 +1609,7 @@ class SupervisedWorker:
         self,
         spec: WorkerSpec,
         policy: Optional[RestartPolicy] = None,
-        start_timeout: float = 120.0,
+        start_timeout: Optional[float] = 120.0,
     ):
         self.spec = spec
         self.policy = policy or RestartPolicy()
@@ -1954,8 +1962,17 @@ class SupervisedWorker:
         Returns as _restart does.
         """
         # As long as a start may take: past it, a worker that never exits must not
-        # hold the GPU's other workers down for good.
-        episode = self._coordinator.wait_all_down(episode, self, self.start_timeout)
+        # hold the GPU's other workers down for good, even when starts have no
+        # limit.
+        episode = self._coordinator.wait_all_down(
+            episode,
+            self,
+            (
+                _DEFAULT_START_TIMEOUT
+                if self.start_timeout is None
+                else self.start_timeout
+            ),
+        )
         with self._lock:
             if self._stopping.is_set():
                 return _STOPPED, attempt
@@ -2061,15 +2078,24 @@ class WorkerSupervisor:
         self,
         specs: Iterable[WorkerSpec],
         policy: Optional[RestartPolicy] = None,
-        start_timeout: float = 120.0,
+        start_timeout: Optional[float] = 120.0,
         stop_timeout: float = 10.0,
+        start_timeouts: Optional[Mapping[str, Optional[float]]] = None,
     ):
+        """
+        start_timeout is how long a worker may take to load and set up its
+        predictor, None for no limit; start_timeouts overrides it per predictor
+        name.
+        """
         self.stop_timeout = stop_timeout
         self._workers: Dict[str, SupervisedWorker] = {}
+        start_timeouts = start_timeouts or {}
         for spec in specs:
             if spec.name in self._workers:
                 raise ValueError(f"Duplicated predictor name: {spec.name}")
-            self._workers[spec.name] = SupervisedWorker(spec, policy, start_timeout)
+            self._workers[spec.name] = SupervisedWorker(
+                spec, policy, start_timeouts.get(spec.name, start_timeout)
+            )
         self._coordinator = _GPUFaultCoordinator(self._workers.values())
         for worker in self._workers.values():
             worker._coordinator = self._coordinator
