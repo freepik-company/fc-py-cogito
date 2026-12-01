@@ -1,16 +1,21 @@
 import asyncio
 import inspect
 import logging
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
+from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2 import CogitoConfig
 from cogito.core.exceptions import AllocationError
 from cogito.core.gateway import build_worker_specs, forward_to_worker
 from cogito.gpu import GPUDevice, GPUInventory
 
 GB = 1024**3
+MULTI_MODEL_EXAMPLE = (
+    Path(__file__).parents[2] / "examples" / "multi-model" / "cogito.yaml"
+)
 
 
 def inventory(*memories_gb):
@@ -147,6 +152,18 @@ def test_requests_that_do_not_fit_raise_an_allocation_error():
         build_worker_specs(
             config(("sdxl", {"resources": {"gpus": 1}})), inventory=inventory()
         )
+
+
+def test_the_multi_model_example_shares_one_gpu():
+    example = ConfigFile.load_from_file(str(MULTI_MODEL_EXAMPLE))
+
+    specs = specs_by_name(build_worker_specs(example, inventory=inventory(24)))
+
+    assert set(specs) == {"classifier", "embedder"}
+    for spec in specs.values():
+        assert spec.cuda_visible_devices == "0"
+        assert spec.gpu_memory_limit == int(24 * GB * 0.4)
+        assert spec.gpu_compute == 0.5
 
 
 class MethodPredictor:
