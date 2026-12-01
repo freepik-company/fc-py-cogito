@@ -8,6 +8,7 @@ import os
 import textwrap
 import threading
 import time
+import types
 
 import pytest
 
@@ -867,7 +868,8 @@ def test_a_worker_that_never_exits_does_not_hold_the_gpu_forever(faults, caplog)
 def _released_from_a_stuck_worker(monkeypatch, policy):
     """
     A worker whose GPU fault restart gave up waiting for "stuck", and a _spawn that
-    fails, as under MPS, while the "attached" flag is set.
+    fails, as under MPS, while the "attached" flag is set. While "hold" is set,
+    _spawn sets "entered" and waits for "release" first.
     """
     worker = _supervised(monkeypatch)
     worker.policy = policy
@@ -878,65 +880,128 @@ def _released_from_a_stuck_worker(monkeypatch, policy):
     episode = _FaultEpisode([worker, stuck], None)
     coordinator._episodes.append(episode)
     worker._fault = episode
-    attached = threading.Event()
-    attached.set()
-    started = object()
-    starts = []
+    t = types.SimpleNamespace(
+        worker=worker,
+        coordinator=coordinator,
+        episode=episode,
+        stuck=stuck,
+        attached=threading.Event(),
+        hold=threading.Event(),
+        entered=threading.Event(),
+        release=threading.Event(),
+        started=object(),
+        starts=[],
+    )
+    t.attached.set()
 
     def spawn(spec, start_timeout, abort=()):
-        starts.append(attached.is_set())
-        if attached.is_set():
+        if t.hold.is_set():
+            t.entered.set()
+            assert t.release.wait(timeout=30.0)
+        t.starts.append(t.attached.is_set())
+        if t.attached.is_set():
             raise worker_module.WorkerStartError(spec.name, "MPS refused the client")
-        return started
+        return t.started
 
     monkeypatch.setattr(worker_module, "_spawn", spawn)
-    return worker, coordinator, episode, stuck, attached, started, starts
+    return t
 
 
 def test_a_stuck_worker_does_not_use_up_the_restarts_of_the_others(monkeypatch, caplog):
     policy = RestartPolicy(initial_delay=0.01, max_delay=0.02, max_restarts=1)
-    worker, coordinator, episode, stuck, attached, started, starts = (
-        _released_from_a_stuck_worker(monkeypatch, policy)
-    )
+    t = _released_from_a_stuck_worker(monkeypatch, policy)
     result = []
     recovering = threading.Thread(
-        target=lambda: result.append(worker._recover(episode, 0)), daemon=True
+        target=lambda: result.append(t.worker._recover(t.episode, 0)), daemon=True
     )
     recovering.start()
 
     # Far more failed starts than max_restarts, and still trying.
-    wait_until(lambda: len(starts) >= 10, timeout=30.0)
-    assert not worker._gave_up and recovering.is_alive()
+    wait_until(lambda: len(t.starts) >= 10, timeout=30.0)
+    assert not t.worker._gave_up and recovering.is_alive()
     uncounted = [r for r in caplog.records if "without counting" in r.getMessage()]
     assert uncounted and uncounted[-1].waiting_for == ["stuck"]
-    assert coordinator.busy()
+    assert t.coordinator.busy()
 
+    # Hold the next start, so it was chosen while the stuck worker was still up:
+    # it does not count whatever the scheduling.
+    t.hold.set()
+    assert t.entered.wait(timeout=30.0)
     # The stuck worker exits at last: MPS takes clients again.
-    attached.clear()
-    coordinator.wait_all_down(episode, stuck)
+    t.attached.clear()
+    t.coordinator.wait_all_down(t.episode, t.stuck)
+    t.release.set()
 
     recovering.join(timeout=30.0)
     assert not recovering.is_alive()
-    assert result == [(started, 0)]
-    assert worker._worker is started and not worker._gave_up
-    assert not coordinator.busy()
+    assert result == [(t.started, 0)]
+    assert t.worker._worker is t.started and not t.worker._gave_up
+    assert t.worker._open_faults == [] and t.worker._uncounted_restarts == 0
+    assert not t.coordinator.busy()
 
 
 def test_failed_starts_count_again_once_the_stuck_worker_is_gone(monkeypatch):
     policy = RestartPolicy(initial_delay=0.01, max_delay=0.02, max_restarts=2)
-    worker, coordinator, episode, stuck, attached, started, starts = (
-        _released_from_a_stuck_worker(monkeypatch, policy)
-    )
+    t = _released_from_a_stuck_worker(monkeypatch, policy)
     result = []
     recovering = threading.Thread(
-        target=lambda: result.append(worker._recover(episode, 0)), daemon=True
+        target=lambda: result.append(t.worker._recover(t.episode, 0)), daemon=True
     )
     recovering.start()
-    wait_until(lambda: len(starts) >= 5, timeout=30.0)
+    wait_until(lambda: len(t.starts) >= 5, timeout=30.0)
 
     # Gone, but the GPU still refuses the worker: the policy applies again.
-    coordinator.wait_all_down(episode, stuck)
+    t.coordinator.wait_all_down(t.episode, t.stuck)
 
     recovering.join(timeout=30.0)
     assert result == [(worker_module._STOPPED, 2)]
-    assert worker._gave_up
+    assert t.worker._gave_up
+
+
+def test_a_crash_after_a_successful_start_counts_while_a_peer_is_still_stuck(
+    monkeypatch,
+):
+    policy = RestartPolicy(initial_delay=0.01, max_delay=0.02, max_restarts=1)
+    t = _released_from_a_stuck_worker(monkeypatch, policy)
+    t.episode.down.add(t.worker)
+    t.worker._fault = None
+    t.worker._open_faults = [t.episode]
+
+    # The GPU takes the worker although the stuck peer is still up.
+    t.attached.clear()
+    assert t.worker._restart(0) == (t.started, 0)
+    assert t.worker._open_faults == [] and t.worker._uncounted_restarts == 0
+
+    # A later ordinary crash follows the policy, the peer being still up.
+    t.attached.set()
+    assert t.worker._restart(0) == (worker_module._STOPPED, 1)
+    assert t.worker._gave_up
+    assert t.coordinator.still_up(t.episode) == ["stuck"]
+
+
+def test_a_later_fault_on_another_gpu_does_not_hide_a_peer_still_stuck(monkeypatch):
+    # A worker on GPUs 0 and 1: it timed out of the GPU 0 fault ("stuck" still up)
+    # and a later fault on GPU 1 opened a separate episode, now over.
+    policy = RestartPolicy(initial_delay=0.01, max_delay=0.02, max_restarts=1)
+    t = _released_from_a_stuck_worker(monkeypatch, policy)
+    t.episode.down.add(t.worker)
+    t.worker._fault = None
+    other = FakeMember("other", ["1"])
+    later = _FaultEpisode([t.worker, other], None)
+    later.down.update([t.worker, other])
+    later.closed = True
+    t.worker._open_faults = [t.episode, later]
+
+    result = []
+    restarting = threading.Thread(
+        target=lambda: result.append(t.worker._restart(0)), daemon=True
+    )
+    restarting.start()
+    wait_until(lambda: len(t.starts) >= 5, timeout=30.0)
+    assert not t.worker._gave_up and restarting.is_alive()
+    assert t.worker._open_faults == [t.episode]
+
+    t.coordinator.wait_all_down(t.episode, t.stuck)
+    restarting.join(timeout=30.0)
+    assert result == [(worker_module._STOPPED, 1)]
+    assert t.worker._gave_up

@@ -1620,8 +1620,11 @@ class SupervisedWorker:
     A worker stuck in the driver may never exit. Past start_timeout the others start
     again without it, but under MPS their starts are likely to fail until it is
     gone: while it is still up, they back off without counting against
-    max_restarts, and each attempt logs the workers still up. Once it exits they
-    count again. The supervisor is not ready meanwhile.
+    max_restarts, and each attempt logs the workers still up. Once it exits, or once
+    a start succeeds, they count again. The supervisor is not ready meanwhile, with
+    no time limit: a worker stuck in the driver only goes away with the container,
+    so giving up would not recover anything either, and both leave the health
+    check failing for the platform to act on.
     """
 
     def __init__(
@@ -1661,10 +1664,10 @@ class SupervisedWorker:
         self._monitor_exited = False
         # Set while a GPU fault or a stop is pending: it cuts a restart backoff.
         self._interrupt = threading.Event()
-        # The last GPU fault the worker restarted for, which may outlive the restart
-        # (a worker stuck on the GPU), and the uncounted restarts while it does.
-        # Only the monitor uses them.
-        self._last_fault: Optional[_FaultEpisode] = None
+        # The GPU faults the worker is restarting for and that may outlive the
+        # restart (a worker stuck on the GPU), and the uncounted restarts while
+        # any does. Kept until a start succeeds. Only the monitor uses them.
+        self._open_faults: List[_FaultEpisode] = []
         self._uncounted_restarts = 0
 
     @property
@@ -2012,21 +2015,34 @@ class SupervisedWorker:
         # nobody did: they all follow the policy, so a GPU that keeps failing ends
         # up given up on.
         forced = bool(episode.origins) and self not in episode.origins
-        self._last_fault = episode
+        # Every fault since the last successful start: one on another GPU of this
+        # worker opens a separate episode, and must not hide a peer still stuck on
+        # the first.
+        self._open_faults.append(episode)
         return self._restart(attempt, forced=forced)
 
     def _stuck_on_gpu(self) -> Optional[List[str]]:
         """
-        The workers that the last GPU fault still waits for: those left up past
-        start_timeout, e.g. stuck in the driver. None once it is over.
+        The workers that the GPU faults since the last successful start still wait
+        for: those left up past start_timeout, e.g. stuck in the driver. None once
+        they are all over.
         """
-        if self._last_fault is None:
-            return None
-        waiting = self._coordinator.still_up(self._last_fault)
-        if waiting is None:
-            self._last_fault = None
+        waiting = set()
+        still_open = []
+        for episode in self._open_faults:
+            names = self._coordinator.still_up(episode)
+            if names is not None:
+                still_open.append(episode)
+                waiting.update(names)
+        self._open_faults = still_open
+        if not waiting:
             self._uncounted_restarts = 0
-        return waiting
+            return None
+        return sorted(waiting)
+
+    def _clear_open_faults(self) -> None:
+        self._open_faults = []
+        self._uncounted_restarts = 0
 
     def _restart(self, attempt: int, forced: bool = False) -> Tuple[Any, int]:
         """
@@ -2038,6 +2054,7 @@ class SupervisedWorker:
         and without counting, until a start fails. While a worker of the last GPU
         fault is still up, restarts back off without counting: under MPS they are
         likely to fail until it exits, and must not use up max_restarts meanwhile.
+        A successful start ends that: a later crash counts as usual.
         """
         while True:
             stuck = None if forced else self._stuck_on_gpu()
@@ -2115,6 +2132,7 @@ class SupervisedWorker:
                 # Without a thread: this may run while the interpreter exits.
                 worker.terminate(timeout=1.0)
                 return (_STOPPED if stopped else None), attempt
+            self._clear_open_faults()
             return worker, attempt
 
 
