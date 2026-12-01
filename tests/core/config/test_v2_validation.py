@@ -133,3 +133,15 @@ def test_predictors_without_a_route_do_not_collide():
     config = make_config(predictor("sdxl"), predictor("clip"))
 
     assert config.get_predictor_names == ["sdxl", "clip"]
+
+
+def test_start_timeout_defaults_to_no_limit():
+    [config] = make_config(predictor("sdxl")).predictors
+
+    assert config.get_start_timeout is None
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_start_timeout_must_be_a_positive_number_of_seconds(value):
+    with pytest.raises(ValidationError):
+        make_config({**predictor("sdxl"), "start_timeout": value})

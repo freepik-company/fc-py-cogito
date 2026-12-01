@@ -22,6 +22,9 @@ class PredictorConfig(BaseModel):
     threads: int = Field(1, ge=1)
     resources: ResourcesConfig = Field(default_factory=ResourcesConfig)
     batching: Optional[BatchingConfig] = None
+    # Seconds a worker may take to load and set up the predictor; None waits as
+    # long as it takes, as in process.
+    start_timeout: Optional[float] = Field(None, gt=0, allow_inf_nan=False)
 
     @property
     def get_class(self) -> str:
@@ -46,3 +49,7 @@ class PredictorConfig(BaseModel):
     @property
     def get_batching(self) -> Optional[BatchingConfig]:
         return self.batching
+
+    @property
+    def get_start_timeout(self) -> Optional[float]:
+        return self.start_timeout

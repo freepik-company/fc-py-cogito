@@ -139,8 +139,14 @@ def wrap_handler(
                     raise
                 except WorkerPredictionError as e:
                     # Failed in a worker: answer as in process, with the
-                    # predictor's own message and traceback.
-                    logging.exception("predictor handler invocation failed")
+                    # predictor's own message and traceback. Logged with the
+                    # worker's traceback: the one here only shows the forward.
+                    logging.error(
+                        "predictor handler invocation failed: %s\n%s",
+                        e.message,
+                        e.traceback or "(no traceback from the worker)",
+                        extra={"predictor": e.predictor},
+                    )
                     return ErrorResponse(
                         message=e.message,
                         traceback=e.traceback if return_traceback else None,

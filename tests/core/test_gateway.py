@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import logging
 from types import SimpleNamespace
 
@@ -5,7 +7,7 @@ import pytest
 
 from cogito.core.config.v2 import CogitoConfig
 from cogito.core.exceptions import AllocationError
-from cogito.core.gateway import build_worker_specs
+from cogito.core.gateway import build_worker_specs, forward_to_worker
 from cogito.gpu import GPUDevice, GPUInventory
 
 GB = 1024**3
@@ -109,6 +111,17 @@ def test_gpu_memory_is_a_fraction_of_the_smallest_device_the_worker_sees():
     assert specs["inherits"].gpu_memory_limit == 20 * GB
 
 
+@pytest.mark.parametrize("resources", [{"gpu_memory": 0.5}, {"gpu_compute": 50}])
+def test_a_capped_predictor_without_gpus_lists_the_gpus_it_inherits(resources):
+    # MPS caps the memory per device of CUDA_VISIBLE_DEVICES: it must be set even
+    # when the gateway does not set it.
+    [spec] = build_worker_specs(
+        config(("capped", {"resources": resources})), inventory=inventory(40, 80)
+    )
+
+    assert spec.cuda_visible_devices == "0,1"
+
+
 def test_gpu_compute_percentage_becomes_a_share():
     [spec] = build_worker_specs(
         config(("sdxl", {"resources": {"gpus": 1, "gpu_compute": 25}})),
@@ -134,3 +147,39 @@ def test_requests_that_do_not_fit_raise_an_allocation_error():
         build_worker_specs(
             config(("sdxl", {"resources": {"gpus": 1}})), inventory=inventory()
         )
+
+
+class MethodPredictor:
+    def predict(self, prompt: str, steps: int = 4) -> str: ...
+
+
+class StaticPredictor:
+    @staticmethod
+    def predict(prompt: str, steps: int = 4) -> str: ...
+
+
+class ClassPredictor:
+    @classmethod
+    def predict(cls, prompt: str, steps: int = 4) -> str: ...
+
+
+class RecordingWorker:
+    def __init__(self):
+        self.inputs = None
+
+    async def predict(self, inputs):
+        self.inputs = inputs
+        return "done"
+
+
+@pytest.mark.parametrize(
+    "predictor_class", [MethodPredictor, StaticPredictor, ClassPredictor]
+)
+def test_the_forward_function_takes_the_inputs_of_predict(predictor_class):
+    worker = RecordingWorker()
+
+    forward = forward_to_worker({"sdxl": worker}, "sdxl", predictor_class)
+
+    assert list(inspect.signature(forward).parameters) == ["prompt", "steps"]
+    assert asyncio.run(forward(prompt="cat", steps=2)) == "done"
+    assert worker.inputs == {"prompt": "cat", "steps": 2}

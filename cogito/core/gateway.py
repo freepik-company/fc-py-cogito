@@ -38,9 +38,10 @@ def build_worker_specs(
     The WorkerSpec of every predictor, in declaration order.
 
     inventory defaults to the GPUs this process may use. A predictor with gpus 0
-    is not placed and inherits the GPUs of the gateway. gpu_memory, a fraction of
-    the device memory, becomes a cap in bytes on the smallest device the worker
-    sees, and gpu_compute, a percentage, a share in (0, 1].
+    is not placed and inherits the GPUs of the gateway, listed in its
+    CUDA_VISIBLE_DEVICES when it caps gpu_memory or gpu_compute. gpu_memory, a
+    fraction of the device memory, becomes a cap in bytes on the smallest device
+    the worker sees, and gpu_compute, a percentage, a share in (0, 1].
 
     Raises AllocationError when the GPU requests do not fit the inventory.
     """
@@ -59,6 +60,12 @@ def build_worker_specs(
         if placement is None:
             visible = inventory.devices
             cuda_visible_devices = None
+            if visible and (
+                resources.gpu_memory is not None or resources.gpu_compute is not None
+            ):
+                # The same GPUs it would inherit, written down: MPS needs them
+                # listed to cap the worker's memory on each one.
+                cuda_visible_devices = ",".join(str(device.index) for device in visible)
         else:
             visible = [
                 device
@@ -102,6 +109,10 @@ def load_predictor_class(class_path: str) -> type:
     """
     Import the predictor class without creating it: the gateway only reads the
     signature of its predict(), the worker loads and sets up the predictor.
+
+    The module is imported in the gateway too, so whatever runs at import time
+    runs twice. Workers are spawned, not forked: nothing the import initialises
+    here (e.g. CUDA) reaches them.
     """
     path, class_name = class_path.split(":")
     module = importlib.import_module(path)
@@ -119,12 +130,18 @@ def forward_to_worker(supervisor, name: str, predictor_class: type) -> Callable:
     """
     predict = predictor_class.predict
     signature = inspect.signature(predict)
+    parameters = list(signature.parameters.values())
+    # Only a plain method still has self here: a staticmethod has no first
+    # parameter to drop, and a classmethod is already bound to the class.
+    if not isinstance(
+        inspect.getattr_static(predictor_class, "predict"),
+        (staticmethod, classmethod),
+    ):
+        parameters = parameters[1:]
 
     @functools.wraps(predict)
     async def forward(**inputs: Any) -> Any:
         return await supervisor[name].predict(inputs)
 
-    forward.__signature__ = signature.replace(
-        parameters=list(signature.parameters.values())[1:]
-    )
+    forward.__signature__ = signature.replace(parameters=parameters)
     return forward

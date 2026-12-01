@@ -1,7 +1,9 @@
 import asyncio
 import inspect
+import itertools
 import logging
 import os
+import re
 import sys
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional, Union
@@ -9,6 +11,7 @@ from typing import Any, Dict, Optional, Union
 import uvicorn
 from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
+from starlette.routing import compile_path
 
 from cogito.api.handlers import (
     create_health_check_handler,
@@ -82,7 +85,16 @@ class Application:
         # one is the gateway that routes requests to them.
         self.supervisor: Optional[WorkerSupervisor] = None
         if not self.config.cogito.runs_in_process:
-            self.supervisor = WorkerSupervisor(build_worker_specs(self.config))
+            self.supervisor = WorkerSupervisor(
+                build_worker_specs(self.config),
+                # No limit unless the predictor sets one: in process, setup()
+                # runs for as long as it takes.
+                start_timeout=None,
+                start_timeouts={
+                    predictor.name: predictor.get_start_timeout
+                    for predictor in self.config.cogito.get_predictors
+                },
+            )
 
         if self.config.cogito.get_server_cache_dir:
             os.environ["HF_HOME"] = self.config.cogito.get_server_cache_dir
@@ -104,18 +116,21 @@ class Application:
                 )
                 sys.exit(1)
 
-            if self.supervisor is not None:
-                try:
-                    # Returns once every predictor is loaded and set up.
-                    await asyncio.to_thread(self.supervisor.start)
-                except WorkerStartError as e:
-                    self._logger.critical(
-                        "Unable to start application",
-                        extra={"predictor": e.predictor, "error": e.detail},
-                    )
-                    sys.exit(1)
-
+            # One try for the start too: a shutdown while a predictor is still
+            # loading cancels the await, and stop() then aborts the start in its
+            # thread, so no worker outlives the gateway.
             try:
+                if self.supervisor is not None:
+                    try:
+                        # Returns once every predictor is loaded and set up.
+                        await asyncio.to_thread(self.supervisor.start)
+                    except WorkerStartError as e:
+                        self._logger.critical(
+                            "Unable to start application",
+                            extra={"predictor": e.predictor, "error": e.detail},
+                        )
+                        sys.exit(1)
+
                 with readiness_context(self.config.cogito.get_server_readiness_file):
                     yield
             finally:
@@ -217,6 +232,7 @@ class Application:
             for predictor in predictors
             if predictor.get_route_path is not None
         }
+        routes = []
         for predictor in predictors:
             # A single predictor keeps the route it gets in process.
             route = (
@@ -239,7 +255,10 @@ class Application:
                     path=path,
                     tags=[],
                 )
+            routes.append((predictor, route))
+        _reject_overlapping_routes(routes)
 
+        for predictor, route in routes:
             self._logger.info(
                 "Adding route",
                 extra={"route": route, "predictor": predictor.name},
@@ -344,3 +363,24 @@ class Application:
     @classmethod
     def _get_default_logger(cls):
         return get_logger("cogito.app")
+
+
+def _reject_overlapping_routes(routes) -> None:
+    """
+    Raise ValueError if a request could match the route of two predictors: only
+    the first would ever get it. '/v1/{model}' takes '/v1/sdxl', for example.
+    Equal paths are already rejected by the config.
+    """
+    for (first, first_route), (second, second_route) in itertools.combinations(
+        routes, 2
+    ):
+        # '/v1/sdxl' and '/v1/sdxl/' reach the same handler.
+        paths = [route.path.rstrip("/") or "/" for route in (first_route, second_route)]
+        for a, b in (paths, paths[::-1]):
+            regex, _, _ = compile_path(a)
+            # A request path b would match: every parameter filled in.
+            if regex.match(re.sub(r"{[^}]*}", "x", b)):
+                raise ValueError(
+                    f"routes of predictors '{first.name}' ({first_route.path}) "
+                    f"and '{second.name}' ({second_route.path}) overlap"
+                )

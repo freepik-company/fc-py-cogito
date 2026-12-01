@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import multiprocessing
 import sys
 import textwrap
@@ -241,8 +242,8 @@ def test_v2_single_predictor_route_runs_its_threads_at_once(
     "resources, devices",
     [
         ("resources: {gpus: 1}", "0"),
-        ("resources: {gpu_memory: 0.5}", None),
-        ("resources: {gpu_compute: 50}", None),
+        ("resources: {gpu_memory: 0.5}", "0"),
+        ("resources: {gpu_compute: 50}", "0"),
     ],
 )
 def test_v2_predictor_with_gpu_resources_runs_in_a_worker_on_its_route(
@@ -320,10 +321,10 @@ V2_MULTI_CONFIG = textwrap.dedent(
       predictors:
         - name: upper
           class: {upper}:Predictor
-          route: {{name: Upper, description: Upper case, path: /v1/upper}}
+          route: {{name: Upper, description: Upper case, path: "{upper_path}"}}
           threads: 2
         - name: times
-          class: {times}:Predictor
+          class: {times}:Predictor{times_fields}
     """
 )
 
@@ -339,7 +340,12 @@ def two_predictors(tmp_path, monkeypatch):
         (tmp_path / f"{module}.py").write_text(source)
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    def write(times="cogito_app_times_predictor", return_traceback=False):
+    def write(
+        times="cogito_app_times_predictor",
+        return_traceback=False,
+        upper_path="/v1/upper",
+        times_fields="",
+    ):
         config_path = tmp_path / "cogito.yaml"
         config_path.write_text(
             V2_MULTI_CONFIG.format(
@@ -347,6 +353,8 @@ def two_predictors(tmp_path, monkeypatch):
                 upper="cogito_app_upper_predictor",
                 times=times,
                 return_traceback=str(return_traceback).lower(),
+                upper_path=upper_path,
+                times_fields=textwrap.indent(times_fields, " " * 6),
             )
         )
         return str(config_path)
@@ -413,6 +421,28 @@ def test_worker_mode_shows_one_route_per_predictor_in_openapi(two_predictors):
     assert set(schemas["timesRequest"]["properties"]) == {"value", "times"}
     assert schemas["upperResponse"]["properties"]["result"]["type"] == "string"
     assert schemas["timesResponse"]["properties"]["result"]["type"] == "integer"
+
+
+@pytest.mark.parametrize("upper_path", ["/v1/{kind}", "/v1/{kind}/", "/{path:path}"])
+def test_routes_that_overlap_are_rejected(two_predictors, upper_path):
+    # times gets /v1/times, which upper's path would also match.
+    with pytest.raises(ValueError, match="'upper'.*'times'.*overlap"):
+        Application(two_predictors(upper_path=upper_path))
+
+
+def test_routes_that_only_share_a_prefix_are_accepted(two_predictors):
+    application = Application(two_predictors(upper_path="/v1/{kind}/upper"))
+
+    assert "/v1/{kind}/upper" in application.app.openapi()["paths"]
+
+
+def test_predictors_start_without_a_limit_unless_they_set_start_timeout(
+    two_predictors,
+):
+    application = Application(two_predictors(times_fields="\nstart_timeout: 900"))
+
+    assert application.supervisor["upper"].start_timeout is None
+    assert application.supervisor["times"].start_timeout == 900
 
 
 def test_each_route_runs_in_the_worker_of_its_predictor(two_predictors):
@@ -530,6 +560,35 @@ def test_a_predictor_failing_setup_stops_the_application(two_predictors, tmp_pat
     assert_no_worker_left()
 
 
+def test_a_shutdown_while_a_predictor_is_setting_up_leaves_no_worker(
+    two_predictors, tmp_path, monkeypatch
+):
+    # Never released: times stays in setup() until the shutdown.
+    monkeypatch.setenv("COGITO_TEST_RELEASE_SETUP", str(tmp_path / "never"))
+    application = Application(two_predictors())
+    app = application.app
+
+    async def scenario():
+        context = app.router.lifespan_context(app)
+        startup = asyncio.create_task(context.__aenter__())
+        deadline = time.monotonic() + 60
+        while not application.supervisor["upper"].is_available():
+            assert time.monotonic() < deadline, "upper did not start"
+            await asyncio.sleep(0.02)
+        # What uvicorn does on SIGTERM during startup.
+        startup.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await startup
+        return time.monotonic()
+
+    cancelled = asyncio.run(scenario())
+
+    # At once, not when the start of times gives up (start_timeout).
+    assert time.monotonic() - cancelled < 30
+    assert not (tmp_path / "readiness.lock").exists()
+    assert_no_worker_left()
+
+
 @pytest.mark.parametrize(
     "error, status",
     [
@@ -584,7 +643,7 @@ def test_worker_route_runs_its_threads_at_once(two_predictors):
 
 @pytest.mark.parametrize("return_traceback", [False, True])
 def test_a_predictor_error_in_a_worker_is_answered_as_in_process(
-    two_predictors, return_traceback
+    two_predictors, return_traceback, caplog
 ):
     application = Application(two_predictors(return_traceback=return_traceback))
 
@@ -595,8 +654,14 @@ def test_a_predictor_error_in_a_worker_is_answered_as_in_process(
 
     application.supervisor["upper"].predict = predict
 
-    status, body = asyncio.run(post(application.app, "/v1/upper", {"text": "a"}))
+    with caplog.at_level(logging.ERROR):
+        status, body = asyncio.run(post(application.app, "/v1/upper", {"text": "a"}))
 
+    # Whatever the response says, the log has the worker's traceback.
+    [record] = [r for r in caplog.records if "invocation failed" in r.message]
+    assert "division by zero" in record.getMessage()
+    assert "Traceback (in the worker)" in record.getMessage()
+    assert record.exc_info is None
     assert status == 500
     expected = {"message": "division by zero"}
     if return_traceback:
