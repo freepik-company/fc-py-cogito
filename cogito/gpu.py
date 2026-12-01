@@ -453,8 +453,9 @@ class GPUUsage:
     process_utilization maps the PID of every process NVML sampled since the
     caller's previous read of the GPU (see gpu_usage()) to the percent of
     time it used the streaming multiprocessors, in its latest sample, None for a
-    PID when NVML reports an invalid value. A compute process missing from it ran
-    nothing on the GPU in that time. It is None when NVML cannot tell (e.g. not
+    PID when NVML reports an invalid value. A process missing from it has no
+    sample in that window, which does not tell it was idle: the read may fall
+    between two of the driver's samples. It is None when NVML cannot tell (e.g. not
     supported by the GPU or the driver).
     """
 
@@ -572,7 +573,7 @@ def _process_utilization(
     try:
         samples = pynvml.nvmlDeviceGetProcessUtilization(handle, since)
     except Exception as error:
-        # NOT_FOUND: no sample since then, so no process ran anything.
+        # NOT_FOUND: no sample since then, of any process.
         not_found = getattr(pynvml, "NVML_ERROR_NOT_FOUND", None)
         if not_found is None or getattr(error, "value", None) != not_found:
             _logger.debug("No process utilisation for GPU %d", index, exc_info=True)

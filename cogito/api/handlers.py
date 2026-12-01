@@ -322,8 +322,9 @@ def _gpu_metrics(
             if memory is not None:
                 metrics["gpu_memory_used_bytes"].append((memory, labels))
             if device_usage.process_utilization is not None:
-                # A compute process NVML has no sample of ran nothing.
-                utilization = device_usage.process_utilization.get(pid, 0)
+                # No sample of the process in the window is no evidence it was
+                # idle (the read may fall between two driver samples): no series.
+                utilization = device_usage.process_utilization.get(pid)
                 if utilization is not None:
                     metrics["gpu_utilization_percent"].append((utilization, labels))
     return metrics

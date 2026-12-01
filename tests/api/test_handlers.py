@@ -538,7 +538,7 @@ def test_metrics_label_each_predictor_and_device(monkeypatch):
             0: _usage(
                 {101: 9 * GB, 102: 8 * GB},
                 utilization=37,
-                # NVML has no sample of 102: it ran nothing.
+                # NVML has no sample of 102 in the window: unknown, not idle.
                 process_utilization={101: 30},
             ),
             # GPU 1 cannot be read.
@@ -565,7 +565,6 @@ def test_metrics_label_each_predictor_and_device(monkeypatch):
         ("gpu_memory_used_bytes", "sdxl", "0"): 9 * GB,
         ("gpu_memory_used_bytes", "upscaler", "0"): 8 * GB,
         ("gpu_utilization_percent", "sdxl", "0"): 30,
-        ("gpu_utilization_percent", "upscaler", "0"): 0,
         ("gpu_device_utilization_percent", None, "0"): 37,
     }
 
@@ -785,3 +784,26 @@ def test_metrics_of_a_scrape_that_timed_out_before_nvml_failed_log_no_error(
     # shield() marks the read's exception retrieved once its waiter is gone: no
     # "Future exception was never retrieved".
     assert unhandled == []
+
+
+def test_metrics_tell_a_measured_idle_process_from_one_without_a_sample(
+    monkeypatch,
+):
+    _install_gpus(
+        monkeypatch,
+        TWO_GPUS,
+        # 7 was sampled idle; 8 runs on the GPU but has no sample in the window.
+        {0: _usage({7: GB, 8: GB}, process_utilization={7: 0})},
+    )
+    supervisor = ResourcesSupervisor(
+        [(_spec("idle", "0"), 7), (_spec("unknown", "0"), 8)]
+    )
+    reader = GPUResourcesReader(_config({"idle": 0.5, "unknown": 0.5}), supervisor)
+
+    utilization = {
+        key: value
+        for key, value in _scrape(monkeypatch, reader).items()
+        if key[0] == "gpu_utilization_percent"
+    }
+
+    assert utilization == {("gpu_utilization_percent", "idle", "0"): 0}

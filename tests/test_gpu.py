@@ -1029,7 +1029,7 @@ def test_gpu_usage_reads_the_latest_utilisation_of_each_process(utilization_nvml
     assert gpu_usage([0])[0].process_utilization == {11: 40, 22: 5, 33: None}
 
 
-def test_gpu_usage_without_samples_means_no_process_ran(utilization_nvml):
+def test_gpu_usage_without_samples_has_no_process_utilisation(utilization_nvml):
     utilization_nvml(
         samples={0: FakeNvmlError(FakeUtilizationNvml.NVML_ERROR_NOT_FOUND)}
     )
