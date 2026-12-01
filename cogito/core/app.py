@@ -14,6 +14,7 @@ from fastapi.exceptions import RequestValidationError
 
 from cogito.api.handlers import (
     create_health_check_handler,
+    create_resources_handler,
     metrics_handler,
     version_handler,
 )
@@ -320,6 +321,22 @@ class Application:
             name="metrics",
             description="Metrics endpoint",
             tags=["metrics"],
+        )
+
+        self.app.add_api_route(
+            "/resources",
+            create_resources_handler(self.config, self.supervisor),
+            methods=["GET"],
+            name="resources",
+            description=(
+                "GPU resources endpoint. Lists the GPUs this process may use with "
+                "their current memory and utilisation, and each predictor's GPU "
+                "allocation (in worker mode) and the device memory NVML reports "
+                "for its process (null when it cannot be told whole, e.g. a GPU "
+                "NVML cannot read, CUDA MPS, or outside the host's PID "
+                "namespace). devices is empty on a CPU-only host."
+            ),
+            tags=["resources"],
         )
 
         self.app.add_api_route(
