@@ -2,12 +2,14 @@ import asyncio
 import json
 import logging
 import multiprocessing
+import os
 import sys
 import textwrap
 import time
 
 import pytest
 
+from cogito.api import handlers
 from cogito.core import gateway, worker
 from cogito.core.app import Application, _paths_may_overlap
 from cogito.core.config.file import ConfigFile
@@ -703,3 +705,61 @@ def test_a_predictor_error_in_a_worker_is_answered_as_in_process(
     if return_traceback:
         expected["traceback"] = "Traceback (in the worker)"
     assert json.loads(body) == expected
+
+
+@pytest.fixture
+def cpu_only(monkeypatch):
+    """A host without GPUs, whatever this machine has."""
+    monkeypatch.setattr(gateway, "gpu_inventory", lambda: GPUInventory())
+    monkeypatch.setattr(handlers, "gpu_inventory", lambda: GPUInventory())
+
+
+def test_resources_in_process_on_a_cpu_only_host(
+    tmp_path, echo_predictor, no_workers, cpu_only
+):
+    application = Application(write_v2_config(tmp_path))
+
+    status, body = asyncio.run(get(application.app, "/resources"))
+
+    assert status == 200
+    assert body == {
+        "devices": [],
+        "predictors": {
+            "echo": {
+                "allocation": None,
+                "usage": {"pid": os.getpid(), "gpu_memory_used": None},
+            }
+        },
+    }
+    assert "/resources" in application.app.openapi()["paths"]
+
+
+def test_resources_in_worker_mode_lists_every_predictor_and_its_worker(
+    two_predictors, cpu_only
+):
+    application = Application(two_predictors())
+    app = application.app
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            pids = {
+                name: application.supervisor[name].pid for name in ("upper", "times")
+            }
+            return pids, await get(app, "/resources")
+
+    pids, (status, body) = asyncio.run(scenario())
+
+    assert status == 200
+    assert body["devices"] == []
+    assert set(body["predictors"]) == {"upper", "times"}
+    for name, predictor in body["predictors"].items():
+        assert predictor["allocation"] == {
+            "gpus": 0,
+            "devices": None,
+            "cuda_visible_devices": None,
+            "gpu_memory_limit": None,
+            "gpu_compute": None,
+        }
+        assert predictor["usage"] == {"pid": pids[name], "gpu_memory_used": None}
+        assert pids[name] not in (None, os.getpid())
+    assert_no_worker_left()

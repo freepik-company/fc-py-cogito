@@ -36,6 +36,9 @@ memory) through NVML, with the pynvml module of the optional cogito[gpu] extra
 (nvidia-ml-py). Without it, or without an NVIDIA driver, the inventory is empty:
 the host is CPU-only.
 
+gpu_usage() reads the current memory, utilisation and compute processes of the
+GPUs given, through NVML too, and is empty in the same cases.
+
 cogito never depends on torch: without it apply_memory_limit() does nothing.
 """
 
@@ -428,6 +431,104 @@ def gpu_uuids() -> Dict[int, str]:
     CPU-only host. CUDA_VISIBLE_DEVICES does not filter it. It never raises.
     """
     return {device.index: device.uuid for device in _nvml_devices()}
+
+
+@dataclass(frozen=True)
+class GPUUsage:
+    """
+    What a GPU is using now, as NVML reports it.
+
+    memory_used and memory_free are in bytes. utilization_gpu and
+    utilization_memory are the percent of time, over NVML's last sample period,
+    the GPU computed and its memory was read or written; None when NVML does not
+    report them (e.g. a GPU in MIG mode). processes maps the PID of every compute
+    process on the GPU to the device memory it uses, in bytes; None when NVML does
+    not report it (e.g. under some drivers, or a process outside this PID
+    namespace). The PIDs are the ones NVML sees: in a container without the host's
+    PID namespace they may not match this process's view.
+    """
+
+    memory_used: int
+    memory_free: int
+    utilization_gpu: Optional[int]
+    utilization_memory: Optional[int]
+    processes: Dict[int, Optional[int]]
+
+
+def gpu_usage(indices: List[int]) -> Dict[int, GPUUsage]:
+    """
+    The current usage of the GPUs with the given NVML indices, by index.
+
+    It never raises: without the pynvml module (the cogito[gpu] extra) or an
+    NVIDIA driver it is empty, as on a CPU-only host. A GPU NVML cannot read is
+    left out and logged; the others are kept.
+    """
+    if not indices:
+        return {}
+    try:
+        import pynvml
+    except ImportError:
+        return {}
+    except Exception:
+        _logger.warning("Unable to import pynvml", exc_info=True)
+        return {}
+
+    try:
+        pynvml.nvmlInit()
+    except Exception as error:
+        _logger.info("NVML is not available, no GPU usage: %s", error)
+        return {}
+    usage = {}
+    try:
+        for index in indices:
+            try:
+                handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                memory = pynvml.nvmlDeviceGetMemoryInfo(handle)
+            except Exception as error:
+                _logger.warning(
+                    "Leaving GPU %d out of the usage: NVML cannot read it: %s",
+                    index,
+                    error,
+                )
+                continue
+            try:
+                rates = pynvml.nvmlDeviceGetUtilizationRates(handle)
+                utilization_gpu, utilization_memory = int(rates.gpu), int(rates.memory)
+            except Exception:
+                _logger.debug("No utilisation for GPU %d", index, exc_info=True)
+                utilization_gpu = utilization_memory = None
+            usage[index] = GPUUsage(
+                memory_used=int(memory.used),
+                memory_free=int(memory.free),
+                utilization_gpu=utilization_gpu,
+                utilization_memory=utilization_memory,
+                processes=_compute_processes(pynvml, handle, index),
+            )
+    finally:
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            _logger.debug("nvmlShutdown failed", exc_info=True)
+    return usage
+
+
+def _compute_processes(pynvml, handle, index: int) -> Dict[int, Optional[int]]:
+    try:
+        processes = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
+    except Exception:
+        _logger.debug("No compute processes for GPU %d", index, exc_info=True)
+        return {}
+    memory: Dict[int, Optional[int]] = {}
+    for process in processes:
+        used = getattr(process, "usedGpuMemory", None)
+        # NVML reports NVML_VALUE_NOT_AVAILABLE (pynvml: None, or 2**64 - 1 in
+        # older bindings) when it cannot tell the memory of a process.
+        if used is None or used >= 2**64 - 1:
+            memory.setdefault(int(process.pid), None)
+            continue
+        previous = memory.get(int(process.pid)) or 0
+        memory[int(process.pid)] = previous + int(used)
+    return memory
 
 
 def _nvml_devices() -> List[GPUDevice]:

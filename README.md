@@ -989,6 +989,7 @@ When you deploy a Cogito application as a RESTful API, several standard endpoint
   - [Kubernetes Integration](#kubernetes-integration)
   - [Using the Readiness File](#using-the-readiness-file)
 - [Metrics Endpoint](#metrics-endpoint)
+- [Resources Endpoint](#resources-endpoint)
 - [Version Endpoint](#version-endpoint)
 
 #### Health Check Endpoint
@@ -1107,6 +1108,40 @@ This approach ensures that traffic is only directed to your service when it's fu
 - **Description**: Exposes Prometheus-compatible metrics about the service's performance and usage.
 - **Response**: Plain text in Prometheus exposition format
 - **Usage**: Can be scraped by Prometheus to monitor application metrics like request count, latency, and resource usage.
+
+#### Resources Endpoint
+
+- **URL**: `/resources`
+- **Method**: `GET`
+- **Description**: Lists the GPUs this process may use with their current memory and utilisation, and, for each predictor, its GPU allocation and the device memory its process uses, all read from NVML. It needs the `cogito[gpu]` extra; on a CPU-only host, or without the extra, `devices` is empty.
+- **Response** (`200 OK`):
+  ```json
+  {
+    "devices": [
+      {
+        "index": 0,
+        "uuid": "GPU-5c3a...",
+        "name": "NVIDIA L40S",
+        "memory": {"total": 48318382080, "used": 20401094656, "free": 27917287424},
+        "utilization": {"gpu": 37, "memory": 12}
+      }
+    ],
+    "predictors": {
+      "sdxl": {
+        "allocation": {
+          "gpus": 0.5,
+          "devices": [0],
+          "cuda_visible_devices": "0",
+          "gpu_memory_limit": 24159191040,
+          "gpu_compute": 0.5
+        },
+        "usage": {"pid": 1234, "gpu_memory_used": 9876543210}
+      }
+    }
+  }
+  ```
+- **Allocation**: in worker mode, what the predictor's worker was started with: its `resources.gpus`, the devices it was placed on (`null` with `gpus: 0`, when it inherits the GPUs of the gateway), its memory cap in bytes per device and its compute share in (0, 1]. In process it is `null`: the predictor uses the GPUs of the process.
+- **Usage**: the PID of the predictor's process (its worker, or the gateway in process) and the device memory NVML reports for it, summed over its GPUs. `gpu_memory_used` is `null` when NVML does not list that PID: in a container without the host's PID namespace, under CUDA MPS, or before the process uses a GPU. A GPU NVML cannot read keeps its `memory.total` with `used`, `free` and `utilization` set to `null`.
 
 #### Version Endpoint
 

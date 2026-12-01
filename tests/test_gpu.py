@@ -15,12 +15,14 @@ from cogito.gpu import (
     GPUDevice,
     GPUFaultWatcher,
     GPUInventory,
+    GPUUsage,
     apply_memory_limit,
     cuda_context_faulted,
     describe_memory_cap,
     format_active_thread_percentage,
     format_pinned_device_mem_limit,
     gpu_inventory,
+    gpu_usage,
     gpu_uuids,
     is_cuda_out_of_memory,
     is_fatal_gpu_error,
@@ -309,9 +311,13 @@ class FakeNvml(types.ModuleType):
         count_error=None,
         failing=(),
         as_bytes=False,
+        usage=None,
     ):
         super().__init__("pynvml")
         self.devices = devices
+        # By index: used, utilization (gpu, memory) or an exception, processes
+        # [(pid, used memory)] or an exception.
+        self.usage = usage or {}
         self.init_error = init_error
         self.count_error = count_error
         # Indices whose handle cannot be read, e.g. NVML_ERROR_NO_PERMISSION.
@@ -346,7 +352,24 @@ class FakeNvml(types.ModuleType):
         return self._string(self.devices[handle][1])
 
     def nvmlDeviceGetMemoryInfo(self, handle):
-        return types.SimpleNamespace(total=self.devices[handle][2])
+        total = self.devices[handle][2]
+        used = self.usage.get(handle, {}).get("used", 0)
+        return types.SimpleNamespace(total=total, used=used, free=total - used)
+
+    def nvmlDeviceGetUtilizationRates(self, handle):
+        rates = self.usage.get(handle, {}).get("utilization", (0, 0))
+        if isinstance(rates, Exception):
+            raise rates
+        return types.SimpleNamespace(gpu=rates[0], memory=rates[1])
+
+    def nvmlDeviceGetComputeRunningProcesses(self, handle):
+        processes = self.usage.get(handle, {}).get("processes", [])
+        if isinstance(processes, Exception):
+            raise processes
+        return [
+            types.SimpleNamespace(pid=pid, usedGpuMemory=used)
+            for pid, used in processes
+        ]
 
 
 THREE_GPUS = [
@@ -803,3 +826,84 @@ def test_cuda_context_not_faulted(monkeypatch, options):
 def test_cuda_context_not_faulted_without_torch(monkeypatch):
     monkeypatch.delitem(sys.modules, "torch", raising=False)
     assert not cuda_context_faulted()
+
+
+def test_gpu_usage_reads_memory_utilization_and_processes(fake_nvml):
+    nvml = fake_nvml(
+        usage={
+            0: {"used": 10 * GB, "utilization": (37, 12), "processes": [(11, 6 * GB)]},
+            2: {
+                "used": 3 * GB,
+                "utilization": (5, 1),
+                # Two contexts of the same process add up.
+                "processes": [(11, GB), (11, GB), (22, 2**64 - 1), (33, None)],
+            },
+        }
+    )
+
+    usage = gpu_usage([0, 2])
+
+    assert usage == {
+        0: GPUUsage(
+            memory_used=10 * GB,
+            memory_free=70 * GB,
+            utilization_gpu=37,
+            utilization_memory=12,
+            processes={11: 6 * GB},
+        ),
+        2: GPUUsage(
+            memory_used=3 * GB,
+            memory_free=21 * GB,
+            utilization_gpu=5,
+            utilization_memory=1,
+            processes={11: 2 * GB, 22: None, 33: None},
+        ),
+    }
+    assert nvml.shutdowns == 1
+
+
+def test_gpu_usage_without_utilization_or_processes_keeps_the_memory(fake_nvml):
+    fake_nvml(
+        usage={
+            0: {
+                "used": GB,
+                "utilization": RuntimeError("Not Supported"),
+                "processes": RuntimeError("Not Supported"),
+            }
+        }
+    )
+
+    assert gpu_usage([0]) == {
+        0: GPUUsage(
+            memory_used=GB,
+            memory_free=79 * GB,
+            utilization_gpu=None,
+            utilization_memory=None,
+            processes={},
+        )
+    }
+
+
+def test_gpu_usage_leaves_out_a_gpu_nvml_cannot_read(fake_nvml):
+    fake_nvml(failing=(1,))
+
+    assert list(gpu_usage([0, 1, 2])) == [0, 2]
+
+
+def test_gpu_usage_is_empty_when_nvml_cannot_start(fake_nvml):
+    fake_nvml(init_error=RuntimeError("Driver Not Loaded"))
+
+    assert gpu_usage([0]) == {}
+
+
+def test_gpu_usage_is_empty_without_pynvml(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+
+    assert gpu_usage([0]) == {}
+
+
+def test_gpu_usage_of_no_gpu_does_not_touch_nvml(fake_nvml):
+    nvml = fake_nvml(init_error=AssertionError("NVML must not start"))
+
+    assert gpu_usage([]) == {}
+    assert nvml.shutdowns == 0
