@@ -82,14 +82,16 @@ def create_resources_handler(config, supervisor=None) -> Callable:
     NVML cannot read, NVML not listing the PID (e.g. under CUDA MPS) or a process
     outside the host's PID namespace, whose PIDs NVML's cannot be matched with.
 
-    One NVML read runs at a time and its response is served again for
+    One NVML read runs at a time, shared by every request that comes while it
+    runs, cancelled ones included, and its response is served again for
     RESOURCES_CACHE_SECONDS, so callers polling the endpoint, or an NVML call that
     hangs, hold at most one thread of the executor /health-check shares.
     """
     inventory = gpu_inventory()
     indices = [device.index for device in inventory.devices]
-    lock = asyncio.Lock()
     cached: Dict[str, Any] = {}
+    # The NVML read in progress, shared by every request that needs it.
+    reading: Dict[str, "asyncio.Future"] = {}
 
     def resources() -> Dict[str, Any]:
         usage = gpu_usage(indices)
@@ -135,13 +137,27 @@ def create_resources_handler(config, supervisor=None) -> Callable:
         return {"devices": devices, "predictors": predictors}
 
     async def resources_handler(request: Request) -> JSONResponse:
-        async with lock:
-            now = time.monotonic()
-            if "body" not in cached or now - cached["at"] >= RESOURCES_CACHE_SECONDS:
-                # NVML calls block; run them off the event loop thread.
-                cached["body"] = await asyncio.to_thread(resources)
-                cached["at"] = time.monotonic()
+        if (
+            "body" in cached
+            and time.monotonic() - cached["at"] < RESOURCES_CACHE_SECONDS
+        ):
             return JSONResponse(cached["body"])
+        # Nothing awaits between this check and storing the read: requests run on
+        # one event loop, so two can never start a read each.
+        if "task" not in reading:
+            reading["task"] = asyncio.ensure_future(refresh())
+        # shield: a cancelled request (a timeout, a client gone) leaves the read
+        # running for the next request instead of starting another thread.
+        return JSONResponse(await asyncio.shield(reading["task"]))
+
+    async def refresh() -> Dict[str, Any]:
+        try:
+            # NVML calls block; run them off the event loop thread.
+            body = await asyncio.to_thread(resources)
+            cached["body"], cached["at"] = body, time.monotonic()
+            return body
+        finally:
+            del reading["task"]
 
     return resources_handler
 

@@ -1,5 +1,6 @@
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -451,3 +452,38 @@ def test_resources_reads_nvml_again_once_the_cache_expires(monkeypatch):
     asyncio.run(handler(MagicMock()))
 
     assert len(asked) == 2
+
+
+def test_resources_a_cancelled_request_leaves_its_read_to_the_next_one(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    def slow_usage(indices):
+        reads.append(indices)
+        started.set()
+        # A hung NVML call, until released.
+        release.wait(timeout=5)
+        return {}
+
+    _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "gpu_usage", slow_usage)
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    async def scenario():
+        first = asyncio.ensure_future(handler(MagicMock()))
+        await asyncio.to_thread(started.wait, 5)
+        # A request timeout, or a client gone.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second = asyncio.ensure_future(handler(MagicMock()))
+        await asyncio.sleep(0.05)
+        release.set()
+        return await second
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    # The second request joined the read the first one started.
+    assert len(reads) == 1
