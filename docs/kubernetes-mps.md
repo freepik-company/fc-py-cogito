@@ -70,7 +70,7 @@ kubectl get pods -n nvidia-device-plugin
 ## Requests and Limits
 
 - Request **one** unit per container: `nvidia.com/gpu: 1` in `limits` (Kubernetes sets the request equal to the limit for extended resources). Under MPS the plugin rejects a request for more than one unit by default (`failRequestsGreaterThanOne`): the pod fails with `UnexpectedAdmissionError`. A request for `2` would not give a bigger share anyway, only access to the same GPU.
-- One unit is one GPU as seen by cogito: the container sees a single whole GPU, and cogito's `gpus`, `gpu_memory` and `gpu_compute` are fractions of that whole GPU, not of the unit.
+- One unit is one GPU as seen by cogito: the container sees a single whole GPU, and cogito's `gpus`, `gpu_memory` and `gpu_compute` refer to that whole GPU, not to the unit. `gpus` and `gpu_memory` are fractions (`gpu_memory: 0.5` is half of the GPU's memory) and `gpu_compute` is a whole percentage (`gpu_compute: 50` is half of its streaming multiprocessors). With `replicas: 2`, a unit is `gpu_memory: 0.5` and `gpu_compute: 50`.
 - A predictor with `gpus` greater than `1` cannot be placed in a pod that has one unit: use a node without sharing for it.
 - Install the `gpu` extra in the image (`pip install "cogito[gpu]"`). Without NVML cogito sees no GPU: a predictor with `gpus > 0` cannot be placed, and `gpu_memory` is ignored with a warning (`No GPU to cap: gpu_memory is ignored`).
 
@@ -180,7 +180,9 @@ curl -s localhost:8000/resources
 
 With [`examples/multi-model`](../examples/multi-model), each response also shows the worker's own environment: `cuda_visible_devices`, which must not be empty for the MPS memory cap to be set, and `mps_active_thread_percentage`, set to the predictor's `gpu_compute` under MPS and empty otherwise. These are what cogito asked for; the daemon still applies the lower of its own limit and that value.
 
-**Whether the caps hold.** Only an allocation or a load that hits them shows it. [`scripts/validate_gpu_limits.py`](../scripts/validate_gpu_limits.py) does that (see [Validating GPU Limits on a Real GPU](../README.md#validating-gpu-limits-on-a-real-gpu)): run it in a pod that gets one MPS unit, from an image with a cogito checkout and `torch`. Every worker it starts is also capped by the daemon at the unit's share, so size `--cap-mb` for it: its uncapped worker allocates one and a half times `--cap-mb`, which must fit in `total / replicas`, and its compute check compares a `0.25` share with a worker that has the unit's share, not the whole GPU (with `replicas: 4` or more, `0.25` is no lower than that share and the compute check cannot pass).
+**Whether the caps hold.** Only an allocation or a load that hits them shows it. [`scripts/validate_gpu_limits.py`](../scripts/validate_gpu_limits.py) does that (see [Validating GPU Limits on a Real GPU](../README.md#validating-gpu-limits-on-a-real-gpu)): run it in a pod that gets one MPS unit, from an image with a cogito checkout and `torch`. Check two things in its output: `PASS` at the end, and `"mps": true` in the JSON report. Without MPS the script runs in degraded mode, can still print `PASS`, and skips the compute check altogether (the report has no `compute` section).
+
+Every worker it starts is also capped by the daemon at the unit's share, so size `--cap-mb` for it: its uncapped worker allocates one and a half times `--cap-mb`, which must fit in `total / replicas`. Its compute check compares a worker with a `0.25` share against one with the unit's share, not the whole GPU. With `replicas: 4` or more, the daemon's `100 / replicas` is `25` or lower, so both workers end up with the same effective ceiling: whatever the timing comparison gives, it does not show that the compute limit holds.
 
 ## MPS vs Time-Slicing vs MIG
 
