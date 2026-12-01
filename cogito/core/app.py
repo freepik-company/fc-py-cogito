@@ -34,6 +34,7 @@ from cogito.core.exceptions import (
     NoThreadsAvailableError,
     PredictorOutOfMemoryError,
     SetupError,
+    WorkerModeRequiredError,
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
@@ -68,6 +69,9 @@ class Application:
                 extra={"error": str(e), "config_file_path": config_file_path},
             )
             self.config = ConfigFile.default()
+
+        if not self.config.cogito.runs_in_process:
+            raise WorkerModeRequiredError()
 
         if self.config.cogito.get_server_cache_dir:
             os.environ["HF_HOME"] = self.config.cogito.get_server_cache_dir
