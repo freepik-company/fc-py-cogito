@@ -8,9 +8,10 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from fastapi import Request, Response
 from fastapi.responses import JSONResponse
-from prometheus_client import generate_latest
+from prometheus_client import CollectorRegistry, generate_latest
 
 from cogito._version import __version__
+from cogito.core.metrics import GPUCollector
 from cogito.core.utils import is_ready
 from cogito.gpu import (
     GPUInventory,
@@ -110,6 +111,8 @@ class GPUResourcesReader:
         self._inventory = gpu_inventory()
         self._indices = [device.index for device in self._inventory.devices]
         self._snapshot: Optional[GPUSnapshot] = None
+        # This reader's own process utilisation cursor, see gpu_usage().
+        self._utilization_read_at: Dict[int, int] = {}
         # The NVML read in progress, shared by every caller that needs it.
         self._reading: Optional["asyncio.Future"] = None
 
@@ -124,6 +127,10 @@ class GPUResourcesReader:
         # one event loop, so two can never start a read each.
         if self._reading is None:
             self._reading = asyncio.ensure_future(self._refresh())
+            # Once every caller gave up waiting (a scrape that timed out), nobody
+            # retrieves a failure of the read: asyncio would log it as never
+            # retrieved, on top of the warning the scrape already logged.
+            self._reading.add_done_callback(_retrieve_exception)
         # shield: a cancelled caller (a timeout, a client gone) leaves the read
         # running for the next one instead of starting another thread.
         return await asyncio.shield(self._reading)
@@ -145,6 +152,11 @@ class GPUResourcesReader:
         try:
             # NVML calls block; run them off the event loop thread.
             snapshot = await asyncio.to_thread(self._read)
+        except BaseException:
+            # A failed read leaves nothing to export: never the previous values.
+            self._snapshot = None
+            raise
+        else:
             self._snapshot = snapshot
             return snapshot
         finally:
@@ -152,7 +164,7 @@ class GPUResourcesReader:
 
     def _read(self) -> GPUSnapshot:
         inventory, config = self._inventory, self._config
-        usage = gpu_usage(self._indices)
+        usage = gpu_usage(self._indices, self._utilization_read_at)
         own_pids = host_pid_namespace()
         devices = [
             {
@@ -200,6 +212,11 @@ class GPUResourcesReader:
         )
 
 
+def _retrieve_exception(future: "asyncio.Future") -> None:
+    if not future.cancelled():
+        future.exception()
+
+
 def create_resources_handler(config, supervisor=None, *, reader=None) -> Callable:
     """
     Build the /resources handler: what a GPUResourcesReader reads, the one given or
@@ -219,8 +236,14 @@ def create_metrics_handler(reader: Optional[GPUResourcesReader] = None) -> Calla
     Build the /metrics handler. With a reader, each scrape first waits up to
     METRICS_GPU_WAIT_SECONDS for its shared NVML read, so the GPU gauges export
     a fresh one; past that, or when the read fails, the scrape answers anyway and
-    the GPU gauges export nothing.
+    the GPU gauges export nothing. The GPU gauges are this reader's alone: they
+    are exported from a registry of the handler's own, after the process-wide
+    metrics.
     """
+    gpu_registry = None
+    if reader is not None:
+        gpu_registry = CollectorRegistry(auto_describe=False)
+        gpu_registry.register(GPUCollector(reader.gpu_metrics))
 
     async def metrics_handler(request: Request) -> Response:
         if reader is not None:
@@ -233,7 +256,10 @@ def create_metrics_handler(reader: Optional[GPUResourcesReader] = None) -> Calla
                 )
             except Exception:
                 _logger.warning("Unable to read the GPU metrics", exc_info=True)
-        return Response(content=generate_latest(), media_type="text/plain")
+        content = generate_latest()
+        if gpu_registry is not None:
+            content += generate_latest(gpu_registry)
+        return Response(content=content, media_type="text/plain")
 
     return metrics_handler
 
@@ -252,14 +278,14 @@ def _gpu_metrics(
     """
     metrics: Dict[str, List[Tuple[float, Dict[str, str]]]] = {
         "gpu_allocated_fraction": [],
-        "gpu_memory_used": [],
-        "gpu_utilization": [],
-        "gpu_device_utilization": [],
+        "gpu_memory_used_bytes": [],
+        "gpu_utilization_percent": [],
+        "gpu_device_utilization_percent": [],
     }
     for device in inventory.devices:
         device_usage = usage.get(device.index)
         if device_usage is not None and device_usage.utilization_gpu is not None:
-            metrics["gpu_device_utilization"].append(
+            metrics["gpu_device_utilization_percent"].append(
                 (device_usage.utilization_gpu, {"device": str(device.index)})
             )
 
@@ -294,12 +320,12 @@ def _gpu_metrics(
             labels = {"predictor": name, "device": str(index)}
             memory = device_usage.processes[pid]
             if memory is not None:
-                metrics["gpu_memory_used"].append((memory, labels))
+                metrics["gpu_memory_used_bytes"].append((memory, labels))
             if device_usage.process_utilization is not None:
                 # A compute process NVML has no sample of ran nothing.
                 utilization = device_usage.process_utilization.get(pid, 0)
                 if utilization is not None:
-                    metrics["gpu_utilization"].append((utilization, labels))
+                    metrics["gpu_utilization_percent"].append((utilization, labels))
     return metrics
 
 

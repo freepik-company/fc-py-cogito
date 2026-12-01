@@ -1,4 +1,5 @@
 import asyncio
+import gc
 import json
 import threading
 from types import SimpleNamespace
@@ -15,7 +16,6 @@ from cogito.api.handlers import (
     create_metrics_handler,
     create_resources_handler,
 )
-from cogito.core import metrics as cogito_metrics
 from cogito.core.utils import readiness_context
 from cogito.gpu import GPUDevice, GPUInventory, GPUUsage
 
@@ -155,7 +155,7 @@ TWO_GPUS = GPUInventory(
 def _install_gpus(monkeypatch, inventory, usage, host_pid_namespace=True):
     asked = []
 
-    def fake_usage(indices):
+    def fake_usage(indices, utilization_read_at=None):
         asked.append(indices)
         return usage
 
@@ -467,7 +467,7 @@ def test_resources_a_cancelled_request_leaves_its_read_to_the_next_one(monkeypat
     release = threading.Event()
     reads = []
 
-    def slow_usage(indices):
+    def slow_usage(indices, utilization_read_at=None):
         reads.append(indices)
         started.set()
         # A hung NVML call, until released.
@@ -507,7 +507,6 @@ GPU_GAUGES = {
 
 def _scrape(monkeypatch, reader):
     """The GPU gauges of a real /metrics scrape, by (name, predictor, device)."""
-    monkeypatch.setattr(cogito_metrics, "_gpu_source", reader.gpu_metrics)
     response = asyncio.run(create_metrics_handler(reader)(MagicMock()))
     assert response.status_code == 200
     return {
@@ -698,7 +697,7 @@ def test_a_hung_nvml_neither_blocks_metrics_nor_leaves_stale_gpu_metrics(
     release = threading.Event()
     hung = []
 
-    def usage(indices):
+    def usage(indices, utilization_read_at=None):
         if hung:
             release.wait(timeout=5)
         return {0: _usage({7: GB}, process_utilization={7: 1})}
@@ -719,7 +718,7 @@ def test_a_hung_nvml_neither_blocks_metrics_nor_leaves_stale_gpu_metrics(
 
 
 def test_metrics_answer_when_the_gpu_read_fails(monkeypatch):
-    def usage(indices):
+    def usage(indices, utilization_read_at=None):
         raise RuntimeError("NVML exploded")
 
     _install_gpus(monkeypatch, TWO_GPUS, {})
@@ -727,3 +726,62 @@ def test_metrics_answer_when_the_gpu_read_fails(monkeypatch):
     reader = GPUResourcesReader(_config({"echo": 0}))
 
     assert _scrape(monkeypatch, reader) == {}
+
+
+def test_a_failed_read_after_a_good_one_exports_no_stale_gpu_metrics(monkeypatch):
+    failing = []
+
+    def usage(indices, utilization_read_at=None):
+        if failing:
+            raise RuntimeError("NVML exploded")
+        return {0: _usage({7: GB}, process_utilization={7: 1})}
+
+    _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "gpu_usage", usage)
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "0"), 7)])
+    reader = GPUResourcesReader(_config({"sdxl": 0.5}), supervisor)
+    assert _scrape(monkeypatch, reader)
+
+    # The cache expired, and the next read fails well within the 3 s an
+    # unanswered scrape still trusts a read for.
+    monkeypatch.setattr(handlers, "RESOURCES_CACHE_SECONDS", 0)
+    failing.append(True)
+
+    assert _scrape(monkeypatch, reader) == {}
+
+
+def test_metrics_of_a_scrape_that_timed_out_before_nvml_failed_log_no_error(
+    monkeypatch,
+):
+    release = threading.Event()
+
+    def usage(indices, utilization_read_at=None):
+        release.wait(timeout=5)
+        raise RuntimeError("NVML exploded")
+
+    _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "gpu_usage", usage)
+    monkeypatch.setattr(handlers, "METRICS_GPU_WAIT_SECONDS", 0.05)
+    reader = GPUResourcesReader(_config({"echo": 0}))
+    handler = create_metrics_handler(reader)
+    unhandled = []
+
+    async def scenario():
+        asyncio.get_running_loop().set_exception_handler(
+            lambda loop, context: unhandled.append(context)
+        )
+        response = await handler(MagicMock())
+        # NVML fails once nobody awaits the read any more.
+        release.set()
+        while reader._reading is not None:
+            await asyncio.sleep(0.01)
+        gc.collect()
+        await asyncio.sleep(0)
+        return response
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    # shield() marks the read's exception retrieved once its waiter is gone: no
+    # "Future exception was never retrieved".
+    assert unhandled == []

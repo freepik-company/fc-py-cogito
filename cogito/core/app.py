@@ -50,7 +50,6 @@ from cogito.core.gateway import (
     predictor_threads,
 )
 from cogito.core.logging import get_logger
-from cogito.core.metrics import set_gpu_source
 from cogito.core.models import BasePredictor
 from cogito.core.utils import (
     create_routes_semaphores,
@@ -318,7 +317,6 @@ class Application:
 
         # One NVML reader for /resources and the GPU gauges of /metrics.
         gpu_reader = GPUResourcesReader(self.config, self.supervisor)
-        set_gpu_source(gpu_reader.gpu_metrics)
 
         self.app.add_api_route(
             "/metrics",

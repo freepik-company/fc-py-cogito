@@ -1114,7 +1114,7 @@ This approach ensures that traffic is only directed to your service when it's fu
   - `gpu_utilization_percent`: the percent of time the predictor's process used the GPU's streaming multiprocessors since the previous read, as NVML samples it (`0` when it ran nothing).
   - `gpu_device_utilization_percent`: the utilisation of the whole GPU, every process on it.
 
-  A value that cannot be told has no series, never `0`: a GPU NVML cannot read, a process NVML does not list on the GPU (e.g. under CUDA MPS), a process outside the host's PID namespace, or several predictors in process, which share one process. A scrape waits up to 2 seconds for the NVML read; past that it answers without GPU gauges rather than with stale ones. Like `/resources`, keep it off public ingress.
+  A value that cannot be told has no series, never `0`: a GPU NVML cannot read, a process NVML does not list on the GPU (e.g. under CUDA MPS), a process outside the host's PID namespace, or several predictors in process, which share one process. A scrape waits up to 2 seconds for the NVML read; past that, or when the read fails, it answers without GPU gauges rather than with stale ones. Each application exports only its own predictors. Like `/resources`, keep it off public ingress.
 
 #### Resources Endpoint
 

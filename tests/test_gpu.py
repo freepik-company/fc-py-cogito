@@ -1010,8 +1010,6 @@ class FakeUtilizationNvml(FakeNvml):
 
 @pytest.fixture
 def utilization_nvml(monkeypatch):
-    monkeypatch.setattr(gpu, "_process_utilization_read_at", {})
-
     def install(**kwargs):
         nvml = FakeUtilizationNvml(THREE_GPUS, **kwargs)
         monkeypatch.setitem(sys.modules, "pynvml", nvml)
@@ -1048,18 +1046,54 @@ def test_gpu_usage_without_process_utilisation_keeps_it_unknown(utilization_nvml
     assert usage.processes == {}
 
 
-def test_gpu_usage_reads_the_samples_since_the_previous_read(
-    utilization_nvml, monkeypatch
-):
-    nvml = utilization_nvml()
-    now = [100.0, 103.5]
+@pytest.fixture
+def clock(monkeypatch):
+    """time.time() for gpu: each read takes the next value, the last one stays."""
+    now = []
     # Patches time.time for everything: the last value stays for other callers.
     monkeypatch.setattr(
         gpu.time, "time", lambda: now.pop(0) if len(now) > 1 else now[0]
     )
+    return now
 
-    gpu_usage([0])
-    gpu_usage([0])
+
+def test_gpu_usage_reads_the_samples_since_the_previous_read(utilization_nvml, clock):
+    nvml = utilization_nvml()
+    clock.extend([100.0, 103.5])
+    read_at = {}
+
+    gpu_usage([0], read_at)
+    gpu_usage([0], read_at)
 
     # The first read looks one second back, the next one since the first.
     assert nvml.since == [(0, 99_000_000), (0, 100_000_000)]
+    assert read_at == {0: 103_500_000}
+
+
+def test_gpu_usage_keeps_the_window_of_a_failed_utilisation_read(
+    utilization_nvml, clock
+):
+    nvml = utilization_nvml(samples={0: FakeNvmlError(15)})
+    clock.extend([100.0, 101.0, 102.0])
+    read_at = {0: 99_000_000}
+
+    assert gpu_usage([0], read_at)[0].process_utilization is None
+    nvml.samples = {}
+    gpu_usage([0], read_at)
+
+    # The failed read moved nothing: the next one still asks from 99 s.
+    assert nvml.since == [(0, 99_000_000), (0, 99_000_000)]
+    assert read_at == {0: 101_000_000}
+
+
+def test_gpu_usage_callers_keep_their_own_utilisation_window(utilization_nvml, clock):
+    nvml = utilization_nvml()
+    clock.extend([100.0, 101.0, 102.0])
+    first, second = {}, {}
+
+    gpu_usage([0], first)
+    gpu_usage([0], second)
+    gpu_usage([0], first)
+
+    # The second caller's read does not move the first one's window.
+    assert nvml.since == [(0, 99_000_000), (0, 100_000_000), (0, 100_000_000)]
