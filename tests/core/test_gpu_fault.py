@@ -697,6 +697,25 @@ def test_an_index_and_a_uuid_share_a_gpu_when_nvml_cannot_tell(faults):
     assert by_uuid.faulted
 
 
+@pytest.mark.parametrize(
+    "first, second, shared",
+    [
+        ("GPU-aaaa", "GPU-aaaa-0000", True),
+        ("GPU-aaaa-0000", "GPU-aaaa", True),
+        ("GPU-aaaa", "GPU-bbbb-1111", False),
+    ],
+)
+def test_a_uuid_prefix_shares_a_gpu_with_its_full_uuid_when_nvml_cannot_tell(
+    faults, first, second, shared
+):
+    origin, neighbour = FakeMember("origin", [first]), FakeMember("other", [second])
+    coordinator = _GPUFaultCoordinator([origin, neighbour])
+
+    coordinator.report_worker(origin, "cuda_error", "illegal memory access")
+
+    assert bool(neighbour.faulted) is shared
+
+
 def test_an_xid_error_finds_a_worker_named_by_index_through_its_uuid(
     monkeypatch, faults
 ):

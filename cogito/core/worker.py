@@ -1328,6 +1328,15 @@ def _share_a_gpu(a: Optional[FrozenSet[str]], b: Optional[FrozenSet[str]]) -> bo
         return True
     if a & b:
         return True
+    # Unresolved (no NVML): a UUID prefix names the GPU of every UUID it starts.
+    a_uuid_entries = [entry for entry in a if not _is_index(entry)]
+    b_uuid_entries = [entry for entry in b if not _is_index(entry)]
+    if any(
+        x.startswith(y) or y.startswith(x)
+        for x in a_uuid_entries
+        for y in b_uuid_entries
+    ):
+        return True
     # Unresolved (no NVML): an index and a UUID may name the same GPU.
     a_indices, a_uuids = any(map(_is_index, a)), not all(map(_is_index, a))
     b_indices, b_uuids = any(map(_is_index, b)), not all(map(_is_index, b))
