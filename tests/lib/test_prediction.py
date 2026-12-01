@@ -2,7 +2,12 @@ import pytest
 from unittest.mock import patch, MagicMock
 
 from cogito.lib.prediction import Predict
-from cogito.core.exceptions import ConfigFileNotFoundError, WorkerModeRequiredError
+from cogito.core.config.v2 import CogitoConfig
+from cogito.core.exceptions import (
+    ConfigFileNotFoundError,
+    PredictorSelectionError,
+    WorkerModeRequiredError,
+)
 
 
 class MockPredictor:
@@ -113,15 +118,137 @@ def test_run_general_exception(
     assert "Test exception" in str(excinfo.value)
 
 
+def v2_config(*predictors):
+    config = MagicMock()
+    config.cogito = CogitoConfig(
+        server=CogitoConfig.default().server,
+        predictors=list(predictors),
+    )
+    return config
+
+
+SDXL = {"name": "sdxl", "class": "predict_sdxl:Predictor"}
+CLIP = {"name": "clip", "class": "predict_clip:Predictor"}
+
+
+@pytest.mark.parametrize(
+    "predictors, name, expected",
+    [
+        ([SDXL], None, "predict_sdxl:Predictor"),
+        ([SDXL], "sdxl", "predict_sdxl:Predictor"),
+        ([SDXL, CLIP], "clip", "predict_clip:Predictor"),
+        ([SDXL, CLIP], "sdxl", "predict_sdxl:Predictor"),
+    ],
+)
 @patch("cogito.lib.prediction.build_config_file")
 @patch("cogito.lib.prediction.instance_class")
-def test_predict_refuses_a_config_that_needs_worker_mode(
+@patch("cogito.lib.prediction.create_request_model", return_value=(None, None))
+@patch("cogito.lib.prediction.get_predictor_handler_return_type")
+def test_predict_runs_the_selected_predictor(
+    _return_type,
+    _request_model,
+    mock_instance_class,
+    mock_build_config_file,
+    predictors,
+    name,
+    expected,
+):
+    mock_build_config_file.return_value = v2_config(*predictors)
+
+    predict = Predict("/path/to/cogito.yaml", predictor=name)
+
+    assert predict.predictor_path == expected
+    mock_instance_class.assert_called_once_with(expected)
+
+
+@pytest.mark.parametrize(
+    "predictors, name, message",
+    [
+        ([SDXL, CLIP], None, "declares 2 predictors, choose one with --predictor"),
+        ([SDXL, CLIP], "flux", "Unknown predictor 'flux', available: ['sdxl', 'clip']"),
+        ([SDXL], "clip", "Unknown predictor 'clip', available: ['sdxl']"),
+    ],
+)
+@patch("cogito.lib.prediction.build_config_file")
+@patch("cogito.lib.prediction.instance_class")
+def test_predict_refuses_a_predictor_it_cannot_select(
+    mock_instance_class, mock_build_config_file, predictors, name, message
+):
+    mock_build_config_file.return_value = v2_config(*predictors)
+
+    with pytest.raises(PredictorSelectionError) as excinfo:
+        Predict("/path/to/cogito.yaml", predictor=name)
+
+    assert message in str(excinfo.value)
+    assert not str(excinfo.value).startswith('"')
+    mock_instance_class.assert_not_called()
+
+
+def test_predict_lists_the_names_when_several_predictors_are_declared():
+    with patch(
+        "cogito.lib.prediction.build_config_file",
+        return_value=v2_config(SDXL, CLIP),
+    ):
+        with pytest.raises(PredictorSelectionError, match="sdxl, clip"):
+            Predict("/path/to/cogito.yaml")
+
+
+@patch("cogito.lib.prediction.build_config_file")
+@patch("cogito.lib.prediction.instance_class")
+def test_predict_refuses_a_name_on_a_config_without_named_predictors(
     mock_instance_class, mock_build_config_file, mock_config_file
 ):
-    mock_config_file.cogito.runs_in_process = False
     mock_build_config_file.return_value = mock_config_file
 
-    with pytest.raises(WorkerModeRequiredError):
-        Predict("/path/to/cogito.yaml")
+    with pytest.raises(PredictorSelectionError, match="config_version 2"):
+        Predict("/path/to/cogito.yaml", predictor="sdxl")
 
     mock_instance_class.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "resources",
+    [{"gpus": 1}, {"gpus": 0.5}, {"gpu_memory": 0.5}, {"gpu_compute": 50}],
+)
+@pytest.mark.parametrize("name", [None, "sdxl"])
+@patch("cogito.lib.prediction.build_config_file")
+@patch("cogito.lib.prediction.instance_class")
+def test_predict_refuses_a_selected_predictor_that_needs_worker_mode(
+    mock_instance_class, mock_build_config_file, name, resources
+):
+    predictors = [{**SDXL, "resources": resources}]
+    if name is not None:
+        predictors.append(CLIP)
+    mock_build_config_file.return_value = v2_config(*predictors)
+
+    with pytest.raises(WorkerModeRequiredError, match="'sdxl'"):
+        Predict("/path/to/cogito.yaml", predictor=name)
+
+    mock_instance_class.assert_not_called()
+
+
+@patch("cogito.lib.prediction.build_config_file")
+@patch("cogito.lib.prediction.instance_class")
+@patch("cogito.lib.prediction.create_request_model", return_value=(None, None))
+@patch("cogito.lib.prediction.get_predictor_handler_return_type")
+def test_predict_runs_a_predictor_without_gpu_next_to_gpu_ones(
+    _return_type, _request_model, mock_instance_class, mock_build_config_file
+):
+    mock_build_config_file.return_value = v2_config(
+        {**SDXL, "resources": {"gpus": 1}}, CLIP
+    )
+
+    Predict("/path/to/cogito.yaml", predictor="clip")
+
+    mock_instance_class.assert_called_once_with("predict_clip:Predictor")
+
+
+@pytest.mark.parametrize(
+    "predictor, start",
+    [(None, "This configuration needs worker mode"), ("sdxl", "Predictor 'sdxl'")],
+)
+def test_worker_mode_required_error_names_the_predictor_when_given(predictor, start):
+    assert str(WorkerModeRequiredError(predictor)).startswith(start)
+    assert str(WorkerModeRequiredError()).startswith(
+        "This configuration needs worker mode"
+    )

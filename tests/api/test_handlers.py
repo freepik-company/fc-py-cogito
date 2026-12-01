@@ -1,12 +1,15 @@
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
-from cogito.api.handlers import create_health_check_handler
+from cogito.api import handlers
+from cogito.api.handlers import create_health_check_handler, create_resources_handler
 from cogito.core.utils import readiness_context
+from cogito.gpu import GPUDevice, GPUInventory, GPUUsage
 
 
 def _call_health_check(readiness_file: str):
@@ -129,3 +132,358 @@ def test_health_check_in_worker_mode_aggregates_every_predictor(
     assert body["predictors"] == {
         name: "ready" if up else "unavailable" for name, up in available.items()
     }
+
+
+GB = 1024**3
+
+TWO_GPUS = GPUInventory(
+    devices=(
+        GPUDevice(index=0, uuid="GPU-0", name="NVIDIA L40S", total_memory=48 * GB),
+        GPUDevice(index=1, uuid="GPU-1", name="NVIDIA L40S", total_memory=48 * GB),
+    )
+)
+
+
+def _install_gpus(monkeypatch, inventory, usage, host_pid_namespace=True):
+    asked = []
+
+    def fake_usage(indices):
+        asked.append(indices)
+        return usage
+
+    monkeypatch.setattr(handlers, "gpu_inventory", lambda: inventory)
+    monkeypatch.setattr(handlers, "gpu_usage", fake_usage)
+    monkeypatch.setattr(handlers, "host_pid_namespace", lambda: host_pid_namespace)
+    return asked
+
+
+def _gpu(processes, used=0):
+    return GPUUsage(
+        memory_used=used,
+        memory_free=48 * GB - used,
+        utilization_gpu=None,
+        utilization_memory=None,
+        processes=processes,
+    )
+
+
+def _config(gpus):
+    """A config v2 stand-in: the resources.gpus of each predictor, by name."""
+    return SimpleNamespace(
+        cogito=SimpleNamespace(
+            get_predictor_names=list(gpus),
+            get_predictor_config=lambda name: SimpleNamespace(
+                get_resources=SimpleNamespace(gpus=gpus[name])
+            ),
+        )
+    )
+
+
+class ResourcesSupervisor:
+    def __init__(self, workers):
+        self._workers = [
+            SimpleNamespace(spec=SimpleNamespace(**spec), pid=pid)
+            for spec, pid in workers
+        ]
+
+    def __iter__(self):
+        return iter(self._workers)
+
+
+def _call_resources(config, supervisor=None):
+    response = asyncio.run(create_resources_handler(config, supervisor)(MagicMock()))
+    assert response.status_code == 200
+    return json.loads(response.body)
+
+
+def _spec(name, cuda_visible_devices, gpu_memory_limit=None, gpu_compute=None):
+    return {
+        "name": name,
+        "cuda_visible_devices": cuda_visible_devices,
+        "gpu_memory_limit": gpu_memory_limit,
+        "gpu_compute": gpu_compute,
+    }
+
+
+def test_resources_on_a_cpu_only_host_lists_no_device(monkeypatch):
+    asked = _install_gpus(monkeypatch, GPUInventory(), {})
+    supervisor = ResourcesSupervisor([(_spec("echo", ""), 101)])
+
+    body = _call_resources(_config({"echo": 0}), supervisor)
+
+    assert body == {
+        "devices": [],
+        "predictors": {
+            "echo": {
+                "allocation": {
+                    "gpus": 0,
+                    "devices": [],
+                    "cuda_visible_devices": "",
+                    "gpu_memory_limit": None,
+                    "gpu_compute": None,
+                },
+                "usage": {"pid": 101, "gpu_memory_used": None},
+            }
+        },
+    }
+    assert asked == [[]]
+
+
+def test_resources_in_worker_mode_shows_allocation_and_usage(monkeypatch):
+    _install_gpus(
+        monkeypatch,
+        TWO_GPUS,
+        {
+            0: GPUUsage(
+                memory_used=20 * GB,
+                memory_free=28 * GB,
+                utilization_gpu=37,
+                utilization_memory=12,
+                processes={101: 9 * GB, 102: 8 * GB},
+            ),
+            # GPU 1 cannot be read: it keeps its total only.
+        },
+    )
+    supervisor = ResourcesSupervisor(
+        [
+            (_spec("sdxl", "0", gpu_memory_limit=24 * GB, gpu_compute=0.5), 101),
+            (_spec("upscaler", "0"), 102),
+            # Inherits the GPUs of the gateway, and is not on any GPU yet.
+            (_spec("tagger", None), 103),
+            # Down: no PID.
+            (_spec("ocr", "1"), None),
+        ]
+    )
+
+    body = _call_resources(
+        _config({"sdxl": 0.5, "upscaler": 0.5, "tagger": 0, "ocr": 1}), supervisor
+    )
+
+    assert body["devices"] == [
+        {
+            "index": 0,
+            "uuid": "GPU-0",
+            "name": "NVIDIA L40S",
+            "memory": {"total": 48 * GB, "used": 20 * GB, "free": 28 * GB},
+            "utilization": {"gpu": 37, "memory": 12},
+        },
+        {
+            "index": 1,
+            "uuid": "GPU-1",
+            "name": "NVIDIA L40S",
+            "memory": {"total": 48 * GB, "used": None, "free": None},
+            "utilization": None,
+        },
+    ]
+    predictors = body["predictors"]
+    assert predictors["sdxl"] == {
+        "allocation": {
+            "gpus": 0.5,
+            "devices": [0],
+            "cuda_visible_devices": "0",
+            "gpu_memory_limit": 24 * GB,
+            "gpu_compute": 0.5,
+        },
+        "usage": {"pid": 101, "gpu_memory_used": 9 * GB},
+    }
+    assert predictors["upscaler"]["usage"] == {"pid": 102, "gpu_memory_used": 8 * GB}
+    assert predictors["tagger"]["allocation"]["devices"] is None
+    assert predictors["tagger"]["usage"] == {"pid": 103, "gpu_memory_used": None}
+    assert predictors["ocr"]["allocation"]["devices"] == [1]
+    assert predictors["ocr"]["usage"] == {"pid": None, "gpu_memory_used": None}
+
+
+def test_resources_sums_a_predictor_over_its_gpus(monkeypatch):
+    def device(processes):
+        return GPUUsage(
+            memory_used=0,
+            memory_free=0,
+            utilization_gpu=None,
+            utilization_memory=None,
+            processes=processes,
+        )
+
+    _install_gpus(monkeypatch, TWO_GPUS, {0: device({7: GB}), 1: device({7: 2 * GB})})
+    supervisor = ResourcesSupervisor([(_spec("big", "0,1"), 7)])
+
+    body = _call_resources(_config({"big": 2}), supervisor)
+
+    assert body["predictors"]["big"]["allocation"]["devices"] == [0, 1]
+    assert body["predictors"]["big"]["usage"] == {"pid": 7, "gpu_memory_used": 3 * GB}
+    assert body["devices"][0]["utilization"] is None
+
+
+def test_resources_hides_a_process_memory_nvml_cannot_tell(monkeypatch):
+    usage = GPUUsage(
+        memory_used=GB,
+        memory_free=47 * GB,
+        utilization_gpu=1,
+        utilization_memory=1,
+        processes={7: None},
+    )
+    _install_gpus(monkeypatch, TWO_GPUS, {0: usage})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "0"), 7)])
+
+    body = _call_resources(_config({"sdxl": 1}), supervisor)
+
+    assert body["predictors"]["sdxl"]["usage"] == {"pid": 7, "gpu_memory_used": None}
+
+
+def test_resources_in_process_has_no_allocation(monkeypatch):
+    pid = 4242
+    monkeypatch.setattr(handlers.os, "getpid", lambda: pid)
+    # In process it sees every GPU: its usage adds them up.
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({pid: GB}), 1: _gpu({})})
+
+    body = _call_resources(_config({"echo": 0}))
+
+    assert body["predictors"] == {
+        "echo": {"allocation": None, "usage": {"pid": pid, "gpu_memory_used": GB}}
+    }
+
+
+def test_resources_in_process_with_a_v1_config_names_the_predictor_class(
+    monkeypatch,
+):
+    _install_gpus(monkeypatch, GPUInventory(), {})
+    config = SimpleNamespace(cogito=SimpleNamespace(get_predictor="predict:Predictor"))
+
+    body = _call_resources(config)
+
+    assert list(body["predictors"]) == ["predict:Predictor"]
+
+
+def test_resources_hides_a_partial_total_when_a_gpu_of_the_predictor_is_unreadable(
+    monkeypatch,
+):
+    # GPU 1 has no usage (NVML cannot read it) and the predictor spans both.
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({7: GB})})
+    supervisor = ResourcesSupervisor(
+        [(_spec("big", "0,1"), 7), (_spec("small", "0"), 8)]
+    )
+
+    body = _call_resources(_config({"big": 2, "small": 0.5}), supervisor)
+
+    assert body["predictors"]["big"]["usage"] == {"pid": 7, "gpu_memory_used": None}
+    # NVML does not list PID 8 on its GPU: no reading, not 0 bytes.
+    assert body["predictors"]["small"]["usage"] == {"pid": 8, "gpu_memory_used": None}
+
+
+def test_resources_hides_a_partial_total_when_a_process_list_failed(monkeypatch):
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({7: GB}), 1: _gpu(None)})
+    supervisor = ResourcesSupervisor(
+        [(_spec("big", "0,1"), 7), (_spec("left", "0"), 7)]
+    )
+
+    body = _call_resources(_config({"big": 2, "left": 1}), supervisor)
+
+    assert body["predictors"]["big"]["usage"]["gpu_memory_used"] is None
+    # Only its own GPUs count: GPU 1 failing does not hide GPU 0's reading.
+    assert body["predictors"]["left"]["usage"]["gpu_memory_used"] == GB
+
+
+def test_resources_reads_a_uuid_entry_as_its_gpu(monkeypatch):
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({}), 1: _gpu({7: GB})})
+    supervisor = ResourcesSupervisor(
+        [(_spec("sdxl", "GPU-1"), 7), (_spec("lost", "GPU-9"), 8)]
+    )
+
+    body = _call_resources(_config({"sdxl": 1, "lost": 1}), supervisor)
+
+    assert body["predictors"]["sdxl"]["allocation"]["devices"] == ["GPU-1"]
+    assert body["predictors"]["sdxl"]["usage"]["gpu_memory_used"] == GB
+    assert body["predictors"]["lost"]["usage"]["gpu_memory_used"] is None
+
+
+def test_resources_outside_the_host_pid_namespace_shows_no_process_memory(
+    monkeypatch,
+):
+    # PID 7 here may be another process's host PID 7: never matched.
+    _install_gpus(
+        monkeypatch, TWO_GPUS, {0: _gpu({7: GB}), 1: _gpu({})}, host_pid_namespace=False
+    )
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "0"), 7)])
+
+    body = _call_resources(_config({"sdxl": 1}), supervisor)
+
+    assert body["predictors"]["sdxl"]["usage"] == {"pid": 7, "gpu_memory_used": None}
+    # Device usage does not depend on PIDs.
+    assert body["devices"][0]["memory"]["used"] == 0
+
+
+def test_resources_reads_the_inventory_once_at_startup(monkeypatch):
+    reads = []
+
+    def inventory():
+        reads.append(1)
+        return TWO_GPUS
+
+    _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "gpu_inventory", inventory)
+    monkeypatch.setattr(handlers, "RESOURCES_CACHE_SECONDS", 0)
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    for _ in range(3):
+        asyncio.run(handler(MagicMock()))
+
+    assert reads == [1]
+
+
+def test_resources_runs_one_nvml_read_at_a_time_and_caches_it(monkeypatch):
+    asked = _install_gpus(monkeypatch, TWO_GPUS, {})
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    async def scenario():
+        return await asyncio.gather(*(handler(MagicMock()) for _ in range(5)))
+
+    responses = asyncio.run(scenario())
+    asyncio.run(handler(MagicMock()))
+
+    assert len(asked) == 1
+    assert len({response.body for response in responses}) == 1
+
+
+def test_resources_reads_nvml_again_once_the_cache_expires(monkeypatch):
+    asked = _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "RESOURCES_CACHE_SECONDS", 0)
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    asyncio.run(handler(MagicMock()))
+    asyncio.run(handler(MagicMock()))
+
+    assert len(asked) == 2
+
+
+def test_resources_a_cancelled_request_leaves_its_read_to_the_next_one(monkeypatch):
+    started = threading.Event()
+    release = threading.Event()
+    reads = []
+
+    def slow_usage(indices):
+        reads.append(indices)
+        started.set()
+        # A hung NVML call, until released.
+        release.wait(timeout=5)
+        return {}
+
+    _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "gpu_usage", slow_usage)
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    async def scenario():
+        first = asyncio.ensure_future(handler(MagicMock()))
+        await asyncio.to_thread(started.wait, 5)
+        # A request timeout, or a client gone.
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        second = asyncio.ensure_future(handler(MagicMock()))
+        await asyncio.sleep(0.05)
+        release.set()
+        return await second
+
+    response = asyncio.run(scenario())
+
+    assert response.status_code == 200
+    # The second request joined the read the first one started.
+    assert len(reads) == 1
