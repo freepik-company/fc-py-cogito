@@ -26,6 +26,11 @@ mps_running() tells whether an MPS control daemon is reachable from this process
 is_cuda_out_of_memory() tells whether an exception is a CUDA out-of-memory error, so
 the worker can report it as such, naming the predictor and its cap.
 
+is_fatal_gpu_error() tells whether an exception is a fatal CUDA error, one that
+leaves the CUDA context unusable (and, under MPS, every client on the GPU);
+cuda_context_faulted() confirms that the context really is broken, and
+GPUFaultWatcher reports the critical Xid errors NVML sees on each GPU.
+
 gpu_inventory() lists the GPUs this process may use (index, UUID, name, total
 memory) through NVML, with the pynvml module of the optional cogito[gpu] extra
 (nvidia-ml-py). Without it, or without an NVIDIA driver, the inventory is empty:
@@ -38,9 +43,11 @@ import logging
 import os
 import re
 import stat
+import sys
+import threading
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
-from typing import List, Optional, Tuple
+from typing import Callable, Dict, List, Optional, Tuple
 
 # Cap in bytes per visible device, read by apply_memory_limit() in the worker.
 GPU_MEMORY_LIMIT_ENV = "COGITO_GPU_MEMORY_LIMIT"
@@ -140,6 +147,113 @@ def is_cuda_out_of_memory(error: BaseException) -> bool:
         # failure already.
         return False
     return any(text in message for text in _CUDA_OUT_OF_MEMORY_MESSAGES)
+
+
+# Fatal CUDA errors: the context that hit one is unusable, and under MPS the fault
+# reaches every client on the GPU. Names and codes come from the cudaError enum in
+# the CUDA runtime's include/driver_types.h, messages from the cudaGetErrorString
+# table in libcudart.so (both in the nvidia-cuda-runtime-cu12 wheel).
+_FATAL_CUDA_ERRORS = (
+    ("cudaErrorECCUncorrectable", 214, "uncorrectable ECC error encountered"),
+    ("cudaErrorIllegalAddress", 700, "an illegal memory access was encountered"),
+    ("cudaErrorHardwareStackError", 714, "hardware stack error"),
+    ("cudaErrorIllegalInstruction", 715, "an illegal instruction was encountered"),
+    ("cudaErrorMisalignedAddress", 716, "misaligned address"),
+    ("cudaErrorInvalidPc", 718, "invalid program counter"),
+    ("cudaErrorLaunchFailure", 719, "unspecified launch failure"),
+    (
+        "cudaErrorMpsConnectionFailed",
+        805,
+        "MPS client failed to connect to the MPS control daemon or the MPS server",
+    ),
+    (
+        "cudaErrorMpsRpcFailure",
+        806,
+        "the remote procedural call between the MPS server and the MPS client failed",
+    ),
+    (
+        "cudaErrorMpsServerNotReady",
+        807,
+        "MPS server is not ready to accept new MPS client requests",
+    ),
+    (
+        "cudaErrorMpsClientTerminated",
+        810,
+        "the MPS client has been terminated by the server",
+    ),
+)
+
+
+def is_fatal_gpu_error(error: BaseException) -> bool:
+    """
+    Whether error is a fatal CUDA error (see _FATAL_CUDA_ERRORS), without
+    importing torch.
+
+    That is an error whose message names one by its cudaError name, or carries
+    its message along with the word CUDA, as PyTorch ("CUDA error: an illegal
+    memory access was encountered") and other frameworks report them. A CUDA
+    out-of-memory error never is. It never raises.
+    """
+    if is_cuda_out_of_memory(error):
+        return False
+    try:
+        message = str(error)
+    except BaseException:
+        # Even a SystemExit from a broken __str__: the caller is reporting a
+        # failure already.
+        return False
+    lowered = message.lower()
+    for name, _code, text in _FATAL_CUDA_ERRORS:
+        if name in message or ("cuda" in lowered and text.lower() in lowered):
+            return True
+    return False
+
+
+def cuda_context_faulted() -> bool:
+    """
+    Whether this process's CUDA context is broken by a fatal error, checked through
+    PyTorch when the predictor already uses CUDA with it.
+
+    A fatal CUDA error is sticky: once a context hit one, every later CUDA call
+    fails with it, so torch.cuda.synchronize() on the device fails with a fatal
+    error too. A message that only mentions one (e.g. a request input echoed in an
+    exception) leaves the context working. Without torch loaded or a CUDA context
+    there is nothing to check and the answer is False. It never raises.
+    """
+    torch = sys.modules.get("torch")
+    if torch is None:
+        return False
+    try:
+        cuda = torch.cuda
+        if not cuda.is_initialized():
+            return False
+        devices = _devices_in_use(torch)
+    except BaseException as error:
+        return is_fatal_gpu_error(error)
+    for device in devices:
+        try:
+            cuda.synchronize(device)
+        except BaseException as error:
+            if is_fatal_gpu_error(error):
+                return True
+    return False
+
+
+def _devices_in_use(torch) -> List[int]:
+    """
+    The devices this process has a CUDA context on: a predictor using several may
+    fault on one that is not the current one. synchronize() on any other would
+    create a context there (memory, and one more MPS client of that GPU).
+
+    torch._C._cuda_hasPrimaryContext is what torch.cuda uses itself to list them;
+    without it, only the current device is checked.
+    """
+    has_context = getattr(torch._C, "_cuda_hasPrimaryContext", None)
+    if has_context is None:
+        return [torch.cuda.current_device()]
+    return [
+        device for device in range(torch.cuda.device_count()) if has_context(device)
+    ]
 
 
 def describe_memory_cap(limit_bytes: Optional[int]) -> str:
@@ -304,20 +418,36 @@ def gpu_inventory(cuda_visible_devices: Optional[str] = None) -> GPUInventory:
     """
     if cuda_visible_devices is None:
         cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    devices = _nvml_devices()
+    return GPUInventory(devices=_select_visible(devices, cuda_visible_devices))
+
+
+def gpu_uuids() -> Dict[int, str]:
+    """
+    The UUID of every GPU on the host, by NVML index; empty without NVML, as on a
+    CPU-only host. CUDA_VISIBLE_DEVICES does not filter it. It never raises.
+    """
+    return {device.index: device.uuid for device in _nvml_devices()}
+
+
+def _nvml_devices() -> List[GPUDevice]:
+    """
+    Every GPU NVML reads, in NVML index order; empty without NVML. It never raises.
+    """
     try:
         import pynvml
     except ImportError:
         _logger.debug("pynvml is not installed: no GPU inventory")
-        return GPUInventory()
+        return []
     except Exception:
         _logger.warning("Unable to import pynvml", exc_info=True)
-        return GPUInventory()
+        return []
 
     try:
         pynvml.nvmlInit()
     except Exception as error:
         _logger.info("NVML is not available, no GPU inventory: %s", error)
-        return GPUInventory()
+        return []
     try:
         devices = []
         for index in range(pynvml.nvmlDeviceGetCount()):
@@ -341,10 +471,122 @@ def gpu_inventory(cuda_visible_devices: Optional[str] = None) -> GPUInventory:
             devices.append(device)
     except Exception:
         _logger.warning("Unable to read the GPU inventory from NVML", exc_info=True)
-        return GPUInventory()
+        return []
     finally:
         try:
             pynvml.nvmlShutdown()
         except Exception:
             _logger.debug("nvmlShutdown failed", exc_info=True)
-    return GPUInventory(devices=_select_visible(devices, cuda_visible_devices))
+    return devices
+
+
+# How long GPUFaultWatcher waits for an NVML event before checking it was stopped.
+_FAULT_WAIT_MS = 1000
+
+
+class GPUFaultWatcher:
+    """
+    Reports the critical Xid errors (nvmlEventTypeXidCriticalError) of every GPU.
+
+    start() registers for the events and starts a thread that calls
+    callback(index, uuid, xid) for each, with the NVML index and UUID of the GPU.
+    Without the pynvml module (the cogito[gpu] extra), without an NVIDIA driver or
+    without a GPU supporting the events it watches nothing, as on a CPU-only host.
+    It never raises: a failure is logged and ends the watch.
+    """
+
+    def __init__(self, callback: Callable[[int, str, int], None]):
+        self._callback = callback
+        self._stopping = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> bool:
+        """
+        Start watching, and return whether any GPU is watched
+        """
+        try:
+            import pynvml
+        except ImportError:
+            _logger.debug("pynvml is not installed: GPU faults are not watched")
+            return False
+        except Exception:
+            _logger.warning("Unable to import pynvml", exc_info=True)
+            return False
+        try:
+            pynvml.nvmlInit()
+        except Exception as error:
+            _logger.info("NVML is not available, GPU faults are not watched: %s", error)
+            return False
+        event_set = None
+        try:
+            event_set = pynvml.nvmlEventSetCreate()
+            watched = 0
+            for index in range(pynvml.nvmlDeviceGetCount()):
+                try:
+                    handle = pynvml.nvmlDeviceGetHandleByIndex(index)
+                    pynvml.nvmlDeviceRegisterEvents(
+                        handle, pynvml.nvmlEventTypeXidCriticalError, event_set
+                    )
+                except Exception as error:
+                    _logger.warning(
+                        "Not watching GPU %d for faults: NVML cannot register its "
+                        "Xid events: %s",
+                        index,
+                        error,
+                    )
+                    continue
+                watched += 1
+        except Exception:
+            _logger.warning("Unable to watch GPU faults through NVML", exc_info=True)
+            watched = 0
+        if not watched:
+            self._release(pynvml, event_set)
+            return False
+        self._thread = threading.Thread(
+            target=self._watch,
+            args=(pynvml, event_set),
+            name="cogito-gpu-fault-watcher",
+            daemon=True,
+        )
+        self._thread.start()
+        return True
+
+    def stop(self, timeout: Optional[float] = None) -> None:
+        self._stopping.set()
+        if self._thread is not None:
+            self._thread.join(timeout)
+
+    def _watch(self, pynvml, event_set) -> None:
+        try:
+            while not self._stopping.is_set():
+                try:
+                    event = pynvml.nvmlEventSetWait_v2(event_set, _FAULT_WAIT_MS)
+                except pynvml.NVMLError as error:
+                    if getattr(error, "value", None) == pynvml.NVML_ERROR_TIMEOUT:
+                        continue
+                    _logger.error("Stopped watching GPU faults: NVML failed: %s", error)
+                    return
+                if not event.eventType & pynvml.nvmlEventTypeXidCriticalError:
+                    continue
+                try:
+                    index = int(pynvml.nvmlDeviceGetIndex(event.device))
+                    uuid = _text(pynvml.nvmlDeviceGetUUID(event.device))
+                    self._callback(index, uuid, int(event.eventData))
+                except Exception:
+                    _logger.error("Unable to handle a GPU fault event", exc_info=True)
+        except Exception:
+            _logger.error("Stopped watching GPU faults", exc_info=True)
+        finally:
+            self._release(pynvml, event_set)
+
+    @staticmethod
+    def _release(pynvml, event_set) -> None:
+        if event_set is not None:
+            try:
+                pynvml.nvmlEventSetFree(event_set)
+            except Exception:
+                _logger.debug("nvmlEventSetFree failed", exc_info=True)
+        try:
+            pynvml.nvmlShutdown()
+        except Exception:
+            _logger.debug("nvmlShutdown failed", exc_info=True)

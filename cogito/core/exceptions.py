@@ -119,3 +119,10 @@ class AllocationError(Exception):
 
     The message is a report of what was requested and what was available.
     """
+
+
+class GPUFaultError(WorkerUnavailableError):
+    """
+    A fatal GPU fault (illegal memory access, a lost MPS server...) took down the
+    worker: it is restarted together with the workers sharing its GPU.
+    """

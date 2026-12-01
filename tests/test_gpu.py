@@ -1,8 +1,10 @@
 import logging
 import os
+import queue
 import socket
 import sys
 import tempfile
+import time
 import types
 
 import pytest
@@ -11,13 +13,17 @@ from cogito import gpu
 from cogito.gpu import (
     GPU_MEMORY_LIMIT_ENV,
     GPUDevice,
+    GPUFaultWatcher,
     GPUInventory,
     apply_memory_limit,
+    cuda_context_faulted,
     describe_memory_cap,
     format_active_thread_percentage,
     format_pinned_device_mem_limit,
     gpu_inventory,
+    gpu_uuids,
     is_cuda_out_of_memory,
+    is_fatal_gpu_error,
     mps_running,
 )
 
@@ -444,6 +450,19 @@ def test_gpu_inventory_reads_cuda_visible_devices_like_cuda(
     assert _indices(gpu_inventory(devices)) == expected
 
 
+def test_gpu_uuids_maps_every_nvml_index_whatever_is_visible(fake_nvml, monkeypatch):
+    fake_nvml()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "2")
+
+    assert gpu_uuids() == {0: "GPU-aaaa-0000", 1: "GPU-bbbb-1111", 2: "GPU-bbbc-2222"}
+
+
+def test_gpu_uuids_is_empty_without_nvml(fake_nvml):
+    fake_nvml(init_error=RuntimeError("NVML Shared Library Not Found"))
+
+    assert gpu_uuids() == {}
+
+
 def test_gpu_inventory_is_empty_without_pynvml(monkeypatch):
     monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
     # A None entry makes "import pynvml" raise ImportError.
@@ -509,3 +528,278 @@ def test_gpu_inventory_warns_about_indices_without_pci_bus_order(
         assert _indices(gpu_inventory("1")) == [1]
 
     assert "CUDA_DEVICE_ORDER is not PCI_BUS_ID" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("CUDA error: an illegal memory access was encountered"),
+        RuntimeError(
+            "CUDA error: unspecified launch failure\nCompile with "
+            "`TORCH_USE_CUDA_DSA` to enable device-side assertions."
+        ),
+        RuntimeError("Triton Error [CUDA]: misaligned address"),
+        RuntimeError("CUDA error: uncorrectable ECC error encountered"),
+        RuntimeError(
+            "CUDA error: the remote procedural call between the MPS server and "
+            "the MPS client failed"
+        ),
+        RuntimeError(
+            "CUDA error: MPS server is not ready to accept new MPS client requests"
+        ),
+        RuntimeError("cudaErrorMpsClientTerminated"),
+        RuntimeError("failed with cudaErrorIllegalAddress (700)"),
+    ],
+)
+def test_is_fatal_gpu_error(error):
+    assert is_fatal_gpu_error(error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        RuntimeError("model exploded"),
+        # The message alone, without CUDA: not a CUDA error.
+        ValueError("misaligned address in the input buffer"),
+        RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"),
+        torch_error("torch.cuda")("an illegal memory access was encountered (CUDA)"),
+        RuntimeError("CUDA error: device-side assert triggered"),
+    ],
+)
+def test_is_not_fatal_gpu_error(error):
+    assert not is_fatal_gpu_error(error)
+
+
+@pytest.mark.parametrize("raised", [RuntimeError, SystemExit, KeyboardInterrupt])
+def test_is_fatal_gpu_error_never_raises(raised):
+    class BrokenStr(Exception):
+        def __str__(self):
+            raise raised("cannot render")
+
+    assert not is_fatal_gpu_error(BrokenStr())
+
+
+class FakeNvmlError(Exception):
+    def __init__(self, value):
+        super().__init__(f"NVML error {value}")
+        self.value = value
+
+
+class FakeEventNvml(FakeNvml):
+    """FakeNvml with NVML events: wait() serves the queued (index, xid) events."""
+
+    nvmlEventTypeXidCriticalError = 0x8
+    NVML_ERROR_NOT_SUPPORTED = 3
+    NVML_ERROR_TIMEOUT = 10
+    NVMLError = FakeNvmlError
+
+    def __init__(self, devices, unsupported=(), wait_error=None, **kwargs):
+        super().__init__(devices, **kwargs)
+        self.unsupported = unsupported
+        self.wait_error = wait_error
+        self.events = queue.Queue()
+        self.registered = []
+        self.freed = 0
+
+    def nvmlEventSetCreate(self):
+        return "event-set"
+
+    def nvmlDeviceRegisterEvents(self, handle, event_types, event_set):
+        if handle in self.unsupported:
+            raise FakeNvmlError(self.NVML_ERROR_NOT_SUPPORTED)
+        self.registered.append((handle, event_types, event_set))
+
+    def nvmlEventSetWait_v2(self, event_set, timeout_ms):
+        if self.wait_error is not None:
+            raise self.wait_error
+        try:
+            index, event_type, xid = self.events.get(timeout=0.01)
+        except queue.Empty:
+            raise FakeNvmlError(self.NVML_ERROR_TIMEOUT) from None
+        return types.SimpleNamespace(device=index, eventType=event_type, eventData=xid)
+
+    def nvmlDeviceGetIndex(self, handle):
+        return handle
+
+    def nvmlEventSetFree(self, event_set):
+        self.freed += 1
+
+
+@pytest.fixture
+def event_nvml(monkeypatch):
+    def install(devices=THREE_GPUS, **kwargs):
+        nvml = FakeEventNvml(devices, **kwargs)
+        monkeypatch.setitem(sys.modules, "pynvml", nvml)
+        return nvml
+
+    return install
+
+
+def _watch(nvml):
+    faults = queue.Queue()
+    watcher = GPUFaultWatcher(lambda *fault: faults.put(fault))
+    return watcher, faults
+
+
+def test_gpu_fault_watcher_reports_critical_xid_errors(event_nvml):
+    nvml = event_nvml()
+    watcher, faults = _watch(nvml)
+    assert watcher.start()
+    try:
+        # Timeouts in between keep the watch going.
+        time.sleep(0.05)
+        nvml.events.put((1, nvml.nvmlEventTypeXidCriticalError, 79))
+        assert faults.get(timeout=5.0) == (1, "GPU-bbbb-1111", 79)
+    finally:
+        watcher.stop(timeout=5.0)
+    assert [handle for handle, _, _ in nvml.registered] == [0, 1, 2]
+    assert nvml.freed == 1 and nvml.shutdowns == 1
+
+
+def test_gpu_fault_watcher_ignores_other_events(event_nvml):
+    nvml = event_nvml()
+    watcher, faults = _watch(nvml)
+    assert watcher.start()
+    try:
+        nvml.events.put((0, 0x1, 0))
+        nvml.events.put((2, nvml.nvmlEventTypeXidCriticalError, 31))
+        assert faults.get(timeout=5.0) == (2, "GPU-bbbc-2222", 31)
+    finally:
+        watcher.stop(timeout=5.0)
+
+
+def test_gpu_fault_watcher_skips_gpus_without_xid_events(event_nvml, caplog):
+    nvml = event_nvml(unsupported=(0,))
+    watcher, _ = _watch(nvml)
+    assert watcher.start()
+    watcher.stop(timeout=5.0)
+    assert [handle for handle, _, _ in nvml.registered] == [1, 2]
+    assert "Not watching GPU 0 for faults" in caplog.text
+
+
+def test_gpu_fault_watcher_watches_nothing_without_supported_gpus(event_nvml):
+    nvml = event_nvml(unsupported=(0, 1, 2))
+    watcher, _ = _watch(nvml)
+    assert not watcher.start()
+    watcher.stop(timeout=5.0)
+    assert nvml.freed == 1 and nvml.shutdowns == 1
+
+
+def test_gpu_fault_watcher_ends_on_an_nvml_failure(event_nvml, caplog):
+    nvml = event_nvml(wait_error=FakeNvmlError(15))
+    watcher, _ = _watch(nvml)
+    assert watcher.start()
+    watcher._thread.join(timeout=5.0)
+    assert not watcher._thread.is_alive()
+    assert "Stopped watching GPU faults" in caplog.text
+    assert nvml.shutdowns == 1
+
+
+def test_gpu_fault_watcher_without_pynvml_watches_nothing(monkeypatch):
+    monkeypatch.setitem(sys.modules, "pynvml", None)
+    watcher = GPUFaultWatcher(lambda *fault: None)
+    assert not watcher.start()
+    watcher.stop()
+
+
+def test_gpu_fault_watcher_without_nvml_watches_nothing(event_nvml):
+    event_nvml(init_error=RuntimeError("NVML Shared Library Not Found"))
+    watcher = GPUFaultWatcher(lambda *fault: None)
+    assert not watcher.start()
+
+
+def _torch_with_cuda(
+    monkeypatch,
+    initialized=True,
+    sync_error=None,
+    devices=1,
+    faulted_device=0,
+    contexts=None,
+    current=0,
+):
+    """A torch whose synchronize() fails with sync_error on faulted_device only.
+    contexts lists the devices with a CUDA context (every one by default); None
+    for a torch without _cuda_hasPrimaryContext."""
+    synchronized = []
+
+    def synchronize(device=None):
+        device = current if device is None else device
+        synchronized.append(device)
+        if sync_error is not None and device == faulted_device:
+            raise sync_error
+
+    cuda = types.SimpleNamespace(
+        is_initialized=lambda: initialized,
+        device_count=lambda: devices,
+        current_device=lambda: current,
+        synchronize=synchronize,
+    )
+    in_use = range(devices) if contexts is None else contexts
+    _C = types.SimpleNamespace(_cuda_hasPrimaryContext=lambda device: device in in_use)
+    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(cuda=cuda, _C=_C))
+    return synchronized
+
+
+def test_cuda_context_faulted_when_the_sticky_error_comes_back(monkeypatch):
+    _torch_with_cuda(
+        monkeypatch,
+        sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
+    )
+    assert cuda_context_faulted()
+
+
+def test_cuda_context_faulted_on_a_device_that_is_not_the_current_one(monkeypatch):
+    synchronized = _torch_with_cuda(
+        monkeypatch,
+        sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
+        devices=3,
+        faulted_device=2,
+    )
+    assert cuda_context_faulted()
+    assert synchronized == [0, 1, 2]
+
+
+def test_cuda_context_not_faulted_checks_every_device_in_use(monkeypatch):
+    synchronized = _torch_with_cuda(monkeypatch, devices=2)
+    assert not cuda_context_faulted()
+    assert synchronized == [0, 1]
+
+
+def test_cuda_context_faulted_creates_no_context_on_unused_devices(monkeypatch):
+    synchronized = _torch_with_cuda(
+        monkeypatch,
+        sync_error=RuntimeError("CUDA error: an illegal memory access was encountered"),
+        devices=4,
+        faulted_device=3,
+        contexts=[1, 3],
+    )
+    assert cuda_context_faulted()
+    assert synchronized == [1, 3]
+
+
+def test_cuda_context_faulted_checks_the_current_device_without_the_context_api(
+    monkeypatch,
+):
+    synchronized = _torch_with_cuda(monkeypatch, devices=3, current=2)
+    del sys.modules["torch"]._C._cuda_hasPrimaryContext
+    assert not cuda_context_faulted()
+    assert synchronized == [2]
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {},
+        {"initialized": False},
+        {"sync_error": RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")},
+        {"sync_error": SystemExit(1)},
+    ],
+)
+def test_cuda_context_not_faulted(monkeypatch, options):
+    _torch_with_cuda(monkeypatch, **options)
+    assert not cuda_context_faulted()
+
+
+def test_cuda_context_not_faulted_without_torch(monkeypatch):
+    monkeypatch.delitem(sys.modules, "torch", raising=False)
+    assert not cuda_context_faulted()

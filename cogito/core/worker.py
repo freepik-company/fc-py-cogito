@@ -22,11 +22,13 @@ from typing import (
     Any,
     Callable,
     Dict,
+    FrozenSet,
     Iterable,
     Iterator,
     List,
     Mapping,
     Optional,
+    Sequence,
     Tuple,
     Union,
 )
@@ -36,6 +38,7 @@ from pydantic import BaseModel
 
 from cogito.core.exceptions import (
     BadRequestError,
+    GPUFaultError,
     PredictorOutOfMemoryError,
     WorkerPredictionError,
     WorkerStartError,
@@ -49,11 +52,15 @@ from cogito.gpu import (
     MPS_ACTIVE_THREAD_PERCENTAGE_ENV,
     MPS_PINNED_DEVICE_MEM_LIMIT_ENV,
     MPS_PIPE_DIRECTORY_ENV,
+    GPUFaultWatcher,
     apply_memory_limit,
+    cuda_context_faulted,
     describe_memory_cap,
     format_active_thread_percentage,
     format_pinned_device_mem_limit,
+    gpu_uuids,
     is_cuda_out_of_memory,
+    is_fatal_gpu_error,
     mps_running,
 )
 
@@ -71,12 +78,14 @@ STOP_MESSAGE = "stop"
 #   {"type": "result", "id": str, "status": "ok", "result": Any}
 #   {"type": "result", "id": str, "status": "error", "error_type": str,
 #    "message": str, "traceback": str}
+#   {"type": "gpu_fault"}   sent last by a worker a fatal GPU fault takes down
 # Responses travel as JSON text, never pickled: a pickled value may reference a
 # type from the predictor module (even a str/int/float subclass), and unpickling
 # it would import that module in the gateway.
 PREDICT_MESSAGE = "predict"
 CANCEL_MESSAGE = "cancel"
 RESULT_MESSAGE = "result"
+GPU_FAULT_MESSAGE = "gpu_fault"
 
 
 def _qualified_name(cls: type) -> str:
@@ -88,6 +97,15 @@ def _qualified_name(cls: type) -> str:
 BAD_REQUEST_ERROR_TYPE = _qualified_name(BadRequestError)
 # A CUDA out-of-memory error, whatever its class: see cogito.gpu.is_cuda_out_of_memory.
 OUT_OF_MEMORY_ERROR_TYPE = _qualified_name(PredictorOutOfMemoryError)
+# A fatal CUDA error that broke the worker's CUDA context, see
+# cogito.gpu.is_fatal_gpu_error and cogito.gpu.cuda_context_faulted.
+GPU_FAULT_ERROR_TYPE = _qualified_name(GPUFaultError)
+
+# Exit code of a worker that hit a fatal GPU fault: its CUDA context is unusable,
+# so it exits right after answering the request that hit it. Only taken for a GPU
+# fault together with the GPU_FAULT_MESSAGE sent before it: a predictor or a
+# library may exit with the same code for another reason.
+GPU_FAULT_EXIT_CODE = 75
 
 _logger = logging.getLogger(__name__)
 
@@ -504,6 +522,10 @@ def _error_response(request_id: str, error: BaseException) -> Dict[str, Any]:
         error_type = BAD_REQUEST_ERROR_TYPE
     elif is_cuda_out_of_memory(error):
         error_type = OUT_OF_MEMORY_ERROR_TYPE
+    elif is_fatal_gpu_error(error) and cuda_context_faulted():
+        # Confirmed on the context itself: a message alone, which may echo a
+        # request input, must not restart every worker on the GPU.
+        error_type = GPU_FAULT_ERROR_TYPE
     else:
         error_type = _qualified_name(type(error))
     try:
@@ -522,9 +544,10 @@ def _error_response(request_id: str, error: BaseException) -> Dict[str, Any]:
     }
 
 
-def _run_request(call: Callable[..., Any], message: Dict[str, Any]) -> str:
+def _run_request(call: Callable[..., Any], message: Dict[str, Any]) -> Tuple[str, bool]:
     """
-    Run one request and return its response as JSON text
+    Run one request and return its response as JSON text, and whether it hit a
+    fatal GPU fault
     """
     try:
         result = jsonable_encoder(call(**message["inputs"]))
@@ -532,6 +555,7 @@ def _run_request(call: Callable[..., Any], message: Dict[str, Any]) -> str:
         # BaseException too: a SystemExit lost in the executor's future would leave
         # the request without a response.
         response = _error_response(message["id"], e)
+        return json.dumps(response), response["error_type"] == GPU_FAULT_ERROR_TYPE
     else:
         response = {
             "type": RESULT_MESSAGE,
@@ -540,11 +564,11 @@ def _run_request(call: Callable[..., Any], message: Dict[str, Any]) -> str:
             "result": result,
         }
     try:
-        return json.dumps(response)
+        return json.dumps(response), False
     except (TypeError, ValueError) as e:
         error = _error_response(message["id"], e)
         error["message"] = f"Unable to serialise the prediction result: {e}"
-        return json.dumps(error)
+        return json.dumps(error), False
 
 
 def _handle_request(
@@ -558,12 +582,37 @@ def _handle_request(
     """
     if not claim(message["id"]):
         return
+    fatal = False
     try:
-        payload = _run_request(call, message)
+        payload, fatal = _run_request(call, message)
     except BaseException as e:
         # Nobody checks the executor's future: whatever goes wrong, answer.
         payload = json.dumps(_error_response(message["id"], e))
     reply(payload)
+    if fatal:
+        _exit_after_gpu_fault(reply)
+
+
+def _exit_after_gpu_fault(reply: Callable[[str], None]) -> None:
+    """
+    Tell the gateway about a fatal GPU fault and exit at once with
+    GPU_FAULT_EXIT_CODE.
+
+    Any further CUDA call fails the same way, and under MPS the server only takes
+    new clients once every client on the GPU is gone. The message tells the
+    gateway why, even if the response was dropped (its request timed out), and
+    fails the worker's other requests in flight with GPUFaultError. reply() has
+    written the message to the pipe when it returns, and the gateway kills the
+    worker's process group when it reaps it.
+
+    Runs on a request thread: nothing here may need the main thread (as
+    signal.signal() does), and the exit happens whatever fails before it.
+    """
+    try:
+        _logger.critical("Fatal GPU fault: the worker exits")
+        reply(json.dumps({"type": GPU_FAULT_MESSAGE}))
+    finally:
+        os._exit(GPU_FAULT_EXIT_CODE)
 
 
 def _serve(
@@ -667,6 +716,8 @@ class PredictorWorker:
         self._pending: Dict[str, Tuple[asyncio.AbstractEventLoop, asyncio.Future]] = {}
         self._pending_lock = threading.Lock()
         self._closed = False
+        # Set by the reader when the worker reports a fatal GPU fault.
+        self.gpu_fault_reported = False
         self._reader = threading.Thread(
             target=self._read_responses,
             name=f"cogito-ipc-{spec.name}",
@@ -752,6 +803,8 @@ class PredictorWorker:
             return response["result"]
         if response["error_type"] == BAD_REQUEST_ERROR_TYPE:
             raise BadRequestError(response["message"])
+        if response["error_type"] == GPU_FAULT_ERROR_TYPE:
+            raise GPUFaultError(name, f"fatal GPU fault: {response['message']}")
         if response["error_type"] == OUT_OF_MEMORY_ERROR_TYPE:
             raise PredictorOutOfMemoryError(
                 name,
@@ -792,9 +845,15 @@ class PredictorWorker:
                     message = json.loads(message)
                 except (TypeError, ValueError):
                     continue
-                if not isinstance(message, dict) or message.get("type") != (
-                    RESULT_MESSAGE
-                ):
+                if not isinstance(message, dict):
+                    continue
+                if message.get("type") == GPU_FAULT_MESSAGE:
+                    # The worker exits next: its other requests in flight fail
+                    # with the same error, not as a plain crash.
+                    self.gpu_fault_reported = True
+                    self._fail_pending("fatal GPU fault in the worker", GPUFaultError)
+                    continue
+                if message.get("type") != RESULT_MESSAGE:
                     continue
                 with self._pending_lock:
                     entry = self._pending.pop(message.get("id"), None)
@@ -810,22 +869,25 @@ class PredictorWorker:
             # The worker is gone: fail what is still waiting instead of hanging.
             self._fail_pending()
 
-    def _fail_pending(self) -> None:
+    def _fail_pending(
+        self,
+        detail: str = "worker exited before responding",
+        error_class: type = WorkerUnavailableError,
+    ) -> None:
         """
-        Fail every request still waiting, and refuse new ones.
+        Fail every request still waiting with error_class, and refuse new ones.
 
         The reader does it on EOF. That EOF never comes while a process the
         predictor forked still holds the worker's end of the pipe, so stop() and
-        terminate() do it too once the worker is gone.
+        terminate() do it too once the worker is gone. A GPU fault does it before
+        the worker is killed.
         """
         with self._pending_lock:
             self._closed = True
             pending = list(self._pending.values())
             self._pending.clear()
         for loop, future in pending:
-            error = WorkerUnavailableError(
-                self.spec.name, "worker exited before responding"
-            )
+            error = error_class(self.spec.name, detail)
             _call_soon(loop, _set_future_exception, future, error)
 
     def stop(self, timeout: float = 10.0) -> None:
@@ -988,17 +1050,19 @@ def spawn_worker(spec: WorkerSpec, start_timeout: float = 120.0) -> PredictorWor
 
 
 class _SpawnAborted(Exception):
-    """The start of a worker was abandoned because its supervisor is stopping"""
+    """The start of a worker was abandoned: its supervisor is stopping, or a GPU
+    fault restarts it"""
 
 
 def _spawn(
-    spec: WorkerSpec, start_timeout: float, abort: Optional[Connection] = None
+    spec: WorkerSpec, start_timeout: float, abort: Sequence[Connection] = ()
 ) -> PredictorWorker:
     """
-    spawn_worker, giving up as soon as abort becomes readable.
+    spawn_worker, giving up as soon as any connection in abort becomes readable.
 
     Loading a predictor can take minutes; a supervisor that is stopping must not
-    wait for it, nor leave the half-started process behind.
+    wait for it, nor leave the half-started process behind. Nor must a GPU fault:
+    under MPS the half-started worker is one more client the GPU waits for.
     """
     env = build_worker_env(spec)
     # The spec is pickled to reach the worker: copy env into a plain dict, since
@@ -1017,9 +1081,7 @@ def _spawn(
 
     try:
         deadline = time.monotonic() + start_timeout
-        ready = wait(
-            [parent_conn] + ([abort] if abort is not None else []), start_timeout
-        )
+        ready = wait([parent_conn] + list(abort), start_timeout)
         if parent_conn not in ready and ready:
             raise _SpawnAborted()
         if not ready:
@@ -1076,7 +1138,7 @@ def _recv_handshake(
     spec: WorkerSpec,
     conn: Connection,
     process: multiprocessing.process.BaseProcess,
-    abort: Optional[Connection],
+    abort: Sequence[Connection],
     deadline: float,
     start_timeout: float,
 ) -> Any:
@@ -1092,7 +1154,7 @@ def _recv_handshake(
 
     def guard() -> None:
         remaining = max(deadline - time.monotonic(), 0)
-        ready = wait([done_reader] + ([abort] if abort is not None else []), remaining)
+        ready = wait([done_reader] + list(abort), remaining)
         if done_reader not in ready:
             outcome.append("aborted" if ready else "timed out")
             # The whole group: a helper the predictor forked holds the pipe too,
@@ -1182,6 +1244,341 @@ class RestartPolicy:
 # on its exit.
 _EXIT_CHECK_INTERVAL = 1.0
 
+# What a monitor's restart returns when it must end: the supervisor stopped or gave
+# up on the worker.
+_STOPPED = object()
+
+
+def _worker_devices(spec: WorkerSpec) -> Tuple[Optional[FrozenSet[str]], bool]:
+    """
+    The GPUs a worker sees and whether CUDA MPS serves it.
+
+    The GPUs are the entries of its CUDA_VISIBLE_DEVICES (set through the spec,
+    its env or inherited), as written there, read up to the first one CUDA stops
+    at: None when every GPU is visible, empty when none is. They name the GPUs as
+    written; _worker_gpus() resolves them.
+    """
+    env: Dict[str, str] = {}
+    if spec.cuda_visible_devices is not None:
+        env["CUDA_VISIBLE_DEVICES"] = spec.cuda_visible_devices
+    env.update(spec.env)
+    visible = env.get("CUDA_VISIBLE_DEVICES")
+    if visible is None:
+        visible = _inherited_env("CUDA_VISIBLE_DEVICES")
+    devices: Optional[FrozenSet[str]] = None
+    if visible is not None:
+        entries = []
+        for entry in visible.split(","):
+            entry = entry.strip()
+            if not entry or entry.startswith("-"):
+                break
+            entries.append(entry)
+        devices = frozenset(entries)
+    mps = (devices is None or bool(devices)) and _serves_mps(spec, env)
+    return devices, mps
+
+
+def _is_index(entry: str) -> bool:
+    return entry.isascii() and entry.isdigit()
+
+
+def _worker_gpus(
+    spec: WorkerSpec, devices: Optional[FrozenSet[str]]
+) -> Optional[FrozenSet[str]]:
+    """
+    The NVML UUIDs of the GPUs a worker sees, to tell which workers share a GPU
+    and which ones an NVML event is about, however each one names its GPUs.
+
+    An index is a CUDA ordinal, which is the NVML index under the
+    CUDA_DEVICE_ORDER=PCI_BUS_ID every worker is given (see build_worker_env). An
+    entry that cannot be resolved (a MIG instance, an unknown or ambiguous UUID, an
+    index under another device order) makes it None: the worker is taken to see
+    every GPU, so a fault never misses it. Without NVML the entries are kept as
+    written.
+    """
+    if not devices:
+        return devices
+    uuids = gpu_uuids()
+    if not uuids:
+        return devices
+    pci_order = spec.env.get("CUDA_DEVICE_ORDER", "PCI_BUS_ID") == "PCI_BUS_ID"
+    resolved = set()
+    for entry in devices:
+        if _is_index(entry):
+            uuid = uuids.get(int(entry)) if pci_order else None
+        else:
+            matches = [uuid for uuid in uuids.values() if uuid.startswith(entry)]
+            uuid = matches[0] if len(matches) == 1 else None
+        if uuid is None:
+            _logger.warning(
+                "Unable to tell which GPU %r is for worker %s: a GPU fault on any "
+                "GPU restarts it",
+                entry,
+                spec.name,
+            )
+            return None
+        resolved.add(uuid)
+    return frozenset(resolved)
+
+
+def _share_a_gpu(a: Optional[FrozenSet[str]], b: Optional[FrozenSet[str]]) -> bool:
+    if (a is not None and not a) or (b is not None and not b):
+        return False
+    if a is None or b is None:
+        return True
+    if a & b:
+        return True
+    # Unresolved (no NVML): a UUID prefix names the GPU of every UUID it starts.
+    a_uuid_entries = [entry for entry in a if not _is_index(entry)]
+    b_uuid_entries = [entry for entry in b if not _is_index(entry)]
+    if any(
+        x.startswith(y) or y.startswith(x)
+        for x in a_uuid_entries
+        for y in b_uuid_entries
+    ):
+        return True
+    # Unresolved (no NVML): an index and a UUID may name the same GPU.
+    a_indices, a_uuids = any(map(_is_index, a)), not all(map(_is_index, a))
+    b_indices, b_uuids = any(map(_is_index, b)), not all(map(_is_index, b))
+    return (a_indices and b_uuids) or (a_uuids and b_indices)
+
+
+def _sees_gpu(devices: Optional[FrozenSet[str]], index: int, uuid: str) -> bool:
+    if devices is None:
+        return True
+    for entry in devices:
+        if _is_index(entry):
+            if int(entry) == index:
+                return True
+        elif uuid.startswith(entry):
+            return True
+    return False
+
+
+class _FaultEpisode:
+    """
+    The workers restarted together after a GPU fault, or after several whose
+    workers overlap
+    """
+
+    def __init__(self, members: "List[SupervisedWorker]", origin):
+        self.members = set(members)
+        # The workers that hit a fault: none when only NVML reported it.
+        self.origins: "set[SupervisedWorker]" = set()
+        if origin is not None:
+            self.origins.add(origin)
+        self.down: "set[SupervisedWorker]" = set()
+        # The episode this one was merged into, and whether it is over.
+        self.merged_into: Optional[_FaultEpisode] = None
+        self.closed = False
+
+    def current(self) -> "_FaultEpisode":
+        episode = self
+        while episode.merged_into is not None:
+            episode = episode.merged_into
+        return episode
+
+
+class _GPUFaultCoordinator:
+    """
+    Restarts every worker on a GPU after a fatal fault on it.
+
+    Under CUDA MPS a fatal fault reaches every client on the GPU, and the MPS
+    server only takes new clients once all of them have exited. So the workers
+    served by MPS on that GPU are killed together, their requests in flight fail,
+    and none of them starts again until all of them are gone. A worker that MPS
+    does not serve has the GPU to itself: only it is restarted.
+
+    Episodes that share a worker are merged: a worker on two GPUs ties their
+    restarts together, since it is a client of both.
+    """
+
+    def __init__(self, workers: "Iterable[SupervisedWorker]"):
+        self._workers = list(workers)
+        self._cond = threading.Condition()
+        self._episodes: List[_FaultEpisode] = []
+
+    def busy(self) -> bool:
+        with self._cond:
+            return bool(self._episodes)
+
+    def report_worker(self, origin: "SupervisedWorker", source: str, detail: str):
+        """
+        origin hit a fatal GPU fault, seen through source (cuda_error, worker_exit)
+        """
+        if origin.mps:
+            members = [
+                worker
+                for worker in self._workers
+                if worker.mps and _share_a_gpu(worker.gpus, origin.gpus)
+            ]
+        else:
+            members = [origin]
+        devices = sorted(origin.devices) if origin.devices is not None else ["all"]
+        self._open(members, origin, devices, source, detail)
+
+    def report_device(self, index: int, uuid: str, xid: int) -> None:
+        """
+        NVML reported a critical Xid error on the GPU with this index and UUID
+        """
+        members = [
+            worker
+            for worker in self._workers
+            if worker.mps and _sees_gpu(worker.gpus, index, uuid)
+        ]
+        self._open(members, None, [str(index)], "nvml_xid", f"Xid {xid}")
+
+    def _open(self, members, origin, devices: List[str], source: str, detail: str):
+        with self._cond:
+            overlapping = [
+                episode
+                for episode in self._episodes
+                if episode.members.intersection(members)
+            ]
+            restarting = set()
+            for episode in overlapping:
+                restarting |= episode.members
+            fresh = [worker for worker in members if worker not in restarting]
+            if members and not fresh:
+                # The same fault, seen again (e.g. the exit of a worker it killed),
+                # unless it ties together episodes that were apart.
+                if len(overlapping) > 1:
+                    self._merge(overlapping[0], overlapping[1:])
+                return
+            episode = None
+            if fresh:
+                episode = _FaultEpisode(fresh, origin)
+                self._episodes.append(episode)
+                self._merge(episode, overlapping)
+        _logger.error(
+            (
+                "Fatal GPU fault: restarting every worker on the GPU"
+                if fresh
+                else "Fatal GPU fault on a GPU no worker shares through MPS"
+            ),
+            extra={
+                "devices": devices,
+                "source": source,
+                "predictor": origin.spec.name if origin is not None else None,
+                "detail": detail,
+                "workers": sorted(worker.spec.name for worker in fresh),
+            },
+        )
+        _count_gpu_fault(devices, source)
+        if episode is None:
+            return
+        message = f"GPU fault on device {','.join(devices)}: {detail}"
+        for worker in fresh:
+            if not worker.fault(episode, message):
+                # Not running (stopping, starting or given up): nothing to wait for.
+                self.leave(worker, episode)
+
+    def _merge(self, episode: _FaultEpisode, others: List[_FaultEpisode]) -> None:
+        """
+        One barrier for every worker on the GPUs involved: fold others into
+        episode. Called with _cond held.
+        """
+        for other in others:
+            episode.members |= other.members
+            episode.down |= other.down
+            episode.origins |= other.origins
+            other.merged_into = episode
+            self._episodes.remove(other)
+        self._cond.notify_all()
+
+    def wait_all_down(
+        self,
+        episode: _FaultEpisode,
+        member: "SupervisedWorker",
+        timeout: Optional[float] = None,
+    ) -> _FaultEpisode:
+        """
+        Mark member's worker as gone, wait until every member's is, and return the
+        episode it ended in (episode, or the one it was merged into).
+
+        After timeout seconds it stops waiting and logs the workers still up: a
+        process stuck in the driver after a fault may never exit, and the others
+        must not wait for it forever. The episode stays open (not ready) until it
+        does exit.
+        """
+        deadline = None if timeout is None else time.monotonic() + timeout
+        with self._cond:
+            while True:
+                episode = episode.current()
+                episode.down.add(member)
+                self._cond.notify_all()
+                if episode.down >= episode.members or member.stopping:
+                    break
+                wait = _EXIT_CHECK_INTERVAL
+                if deadline is not None:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        _logger.error(
+                            "GPU fault restart: workers on the GPU are still up, "
+                            "restarting without waiting for them",
+                            extra={
+                                "predictor": member.spec.name,
+                                "timeout": timeout,
+                                "waiting_for": sorted(
+                                    worker.spec.name
+                                    for worker in episode.members - episode.down
+                                ),
+                            },
+                        )
+                        # Restarting on its own now: a new fault of its own must not
+                        # be taken for this one.
+                        episode.members.discard(member)
+                        episode.down.discard(member)
+                        break
+                    wait = min(wait, remaining)
+                self._cond.wait(wait)
+            self._close_if_done(episode)
+            return episode
+
+    def leave(self, member: "SupervisedWorker", episode=None) -> None:
+        """
+        Take member out of episode, or of every episode, e.g. once it stopped
+        """
+        with self._cond:
+            if episode is not None:
+                episode = episode.current()
+            for open_episode in list(self._episodes):
+                if episode is None or open_episode is episode:
+                    open_episode.members.discard(member)
+                    open_episode.down.discard(member)
+                    self._close_if_done(open_episode)
+            self._cond.notify_all()
+
+    def _close_if_done(self, episode: _FaultEpisode) -> None:
+        if episode.down >= episode.members and episode in self._episodes:
+            self._episodes.remove(episode)
+            episode.closed = True
+
+
+def _count_gpu_fault(devices: List[str], source: str) -> None:
+    try:
+        # Imported here: worker processes import this module and must not set up
+        # the metrics exporter.
+        from cogito.core.metrics import gpu_faults
+
+        for device in devices:
+            gpu_faults.add(1, {"device": device, "source": source})
+    except Exception:
+        _logger.warning("Unable to count the GPU fault", exc_info=True)
+
+
+def _kill_worker(worker: PredictorWorker) -> None:
+    """
+    Kill a worker and its process group without asking it first: on a GPU that
+    faulted, a worker asked to stop could hang draining its requests.
+    """
+    try:
+        if worker.process.is_alive():
+            worker.process.kill()
+    except (ProcessLookupError, ValueError):
+        pass
+    _kill_process_group(worker.process)
+
 
 class SupervisedWorker:
     """
@@ -1191,6 +1588,13 @@ class SupervisedWorker:
     the requests it had in flight fail with WorkerUnavailableError (see
     PredictorWorker), and the worker is started again following the restart
     policy. Requests made while it is down fail at once instead of waiting.
+
+    After a fatal GPU fault (a fatal CUDA error, an exit with GPU_FAULT_EXIT_CODE
+    or, with a WorkerSupervisor, a critical Xid error from NVML) the worker is
+    restarted together with the workers that share its GPU through CUDA MPS, see
+    _GPUFaultCoordinator. Only the worker that hit the fault backs off; the others
+    start again as soon as every worker on the GPU is gone. After a fault only NVML
+    reported, nobody hit it: every worker backs off and counts against the policy.
     """
 
     def __init__(
@@ -1217,6 +1621,23 @@ class SupervisedWorker:
         self._monitor_done = threading.Event()
         self._started = False
         self._start_done = threading.Event()
+        self.devices, self.mps = _worker_devices(spec)
+        # Only the workers MPS serves are matched with each other's GPUs.
+        self.gpus = _worker_gpus(spec, self.devices) if self.mps else self.devices
+        self._coordinator = _GPUFaultCoordinator([self])
+        # The GPU fault the worker is being restarted for, if any.
+        self._fault: Optional[_FaultEpisode] = None
+        # Written by fault() and drained once the fault is over: it aborts a start
+        # in progress, like the wake pipe for a stop.
+        self._fault_reader, self._fault_writer = _MP_CONTEXT.Pipe(duplex=False)
+        # Set, under _lock, before the monitor leaves the GPU fault episodes.
+        self._monitor_exited = False
+        # Set while a GPU fault or a stop is pending: it cuts a restart backoff.
+        self._interrupt = threading.Event()
+
+    @property
+    def stopping(self) -> bool:
+        return self._stopping.is_set()
 
     @property
     def pid(self) -> Optional[int]:
@@ -1245,7 +1666,9 @@ class SupervisedWorker:
                 owns_start = True
                 self._started = True
             try:
-                worker = _spawn(self.spec, self.start_timeout, abort=self._wake_reader)
+                worker = _spawn(
+                    self.spec, self.start_timeout, abort=[self._wake_reader]
+                )
             except _SpawnAborted:
                 raise WorkerStartError(
                     self.spec.name, "stopped while starting"
@@ -1317,10 +1740,53 @@ class SupervisedWorker:
                     detail = "worker is not running"
                 elif self._gave_up:
                     detail = "worker crashed and is no longer restarted"
+                elif self._fault is not None:
+                    detail = "worker is restarting after a GPU fault"
                 else:
                     detail = "worker is restarting"
                 raise WorkerUnavailableError(self.spec.name, detail)
-        return await worker.predict(inputs, timeout)
+        try:
+            return await worker.predict(inputs, timeout)
+        except GPUFaultError:
+            with self._lock:
+                # Not when a fault already killed it: that is the error being
+                # raised here.
+                current = self._worker is worker and self._fault is None
+            if current:
+                # Not the error message: it goes to the requests of other workers.
+                self._coordinator.report_worker(self, "cuda_error", "fatal CUDA error")
+            raise
+
+    def fault(self, episode: _FaultEpisode, detail: str) -> bool:
+        """
+        Kill the worker for a GPU fault: its requests in flight fail with
+        GPUFaultError, and the monitor starts it again once every worker of
+        episode is gone. Returns False if the worker is not running under a
+        monitor (stopping, starting for the first time, given up).
+        """
+        with self._lock:
+            if (
+                self._stopping.is_set()
+                or self._monitor is None
+                or self._monitor_exited
+                # A fault whose episode is over no longer holds the worker back:
+                # a new one must still find it.
+                or (self._fault is not None and not self._fault.current().closed)
+            ):
+                return False
+            self._fault = episode
+            self._interrupt.set()
+            try:
+                self._fault_writer.send(None)
+            except (BrokenPipeError, OSError):
+                pass
+            worker = self._worker
+            self._worker = None
+        if worker is not None:
+            # Before the kill: a request must never wait on a dead GPU.
+            worker._fail_pending(detail, GPUFaultError)
+            _kill_worker(worker)
+        return True
 
     def stop(self, timeout: float = 10.0) -> None:
         """
@@ -1375,6 +1841,7 @@ class SupervisedWorker:
                 # Preserve the handle before marking shutdown as started.
                 self._stopping_worker = self._worker
                 self._stopping.set()
+                self._interrupt.set()
                 self._worker = None
             worker = self._stopping_worker
             started = self._started
@@ -1401,67 +1868,135 @@ class SupervisedWorker:
             if not self._stopping.is_set():
                 self._watch(worker)
         finally:
+            with self._lock:
+                # From here fault() refuses the worker, so leave() below takes it
+                # out of every episode it can be in.
+                self._monitor_exited = True
+            # A GPU fault restart must not wait for a worker that is gone for good.
+            self._coordinator.leave(self)
             self._monitor_done.set()
 
     def _close_wake_pipe(self) -> None:
         self._wake_writer.close()
         self._wake_reader.close()
+        self._fault_writer.close()
+        self._fault_reader.close()
 
-    def _watch(self, worker: PredictorWorker) -> None:
+    def _watch(self, worker: Optional[PredictorWorker]) -> None:
         attempt = 0
         while True:
-            started_at = time.monotonic()
-            # The sentinel alone is not enough: a process the predictor forked
-            # inherits the pipe behind it and keeps it open after the worker died.
-            while not self._stopping.is_set() and worker.process.is_alive():
-                wait(
-                    [worker.process.sentinel, self._wake_reader],
-                    _EXIT_CHECK_INTERVAL,
-                )
-            if self._stopping.is_set():
-                return
-            uptime = time.monotonic() - started_at
+            # None: a GPU fault came while the worker was being restarted.
+            if worker is not None:
+                started_at = time.monotonic()
+                # The sentinel alone is not enough: a process the predictor forked
+                # inherits the pipe behind it and keeps it open after the worker
+                # died.
+                while not self._stopping.is_set() and worker.process.is_alive():
+                    wait(
+                        [worker.process.sentinel, self._wake_reader],
+                        _EXIT_CHECK_INTERVAL,
+                    )
+                if self._stopping.is_set():
+                    with self._lock:
+                        # Only a worker fault() killed is nobody else's: one that
+                        # start() abandons is terminated by start() itself.
+                        orphaned = (
+                            self._fault is not None
+                            and worker is not self._stopping_worker
+                        )
+                    if orphaned:
+                        # Killed for a GPU fault: stop() does not know it any more.
+                        # Without a thread: this may run while the interpreter exits.
+                        worker.terminate(timeout=1.0)
+                    return
+                uptime = time.monotonic() - started_at
+                with self._lock:
+                    if self._worker is worker:
+                        self._worker = None
+                    killed = self._fault is not None
+                # The process is gone: this only reaps it and lets the reader
+                # thread fail the requests it had in flight.
+                worker.stop(timeout=1.0)
+                if not killed:
+                    _logger.error(
+                        "Worker exited unexpectedly",
+                        extra={
+                            "predictor": self.spec.name,
+                            "pid": worker.pid,
+                            "exitcode": worker.process.exitcode,
+                            "uptime": round(uptime, 3),
+                        },
+                    )
+                    if (
+                        worker.process.exitcode == GPU_FAULT_EXIT_CODE
+                        and worker.gpu_fault_reported
+                    ):
+                        self._coordinator.report_worker(
+                            self, "worker_exit", "worker exited after a GPU fault"
+                        )
+                if uptime >= self.policy.reset_after:
+                    attempt = 0
+
             with self._lock:
-                if self._worker is worker:
-                    self._worker = None
-            # The process is gone: this only reaps it and lets the reader thread
-            # fail the requests it had in flight.
-            worker.stop(timeout=1.0)
-            _logger.error(
-                "Worker exited unexpectedly",
-                extra={
-                    "predictor": self.spec.name,
-                    "pid": worker.pid,
-                    "exitcode": worker.process.exitcode,
-                    "uptime": round(uptime, 3),
-                },
-            )
-            if uptime >= self.policy.reset_after:
-                attempt = 0
-
-            worker, attempt = self._restart(attempt)
-            if worker is None:
+                episode = self._fault
+            if episode is not None:
+                worker, attempt = self._recover(episode, attempt)
+            else:
+                worker, attempt = self._restart(attempt)
+            if worker is _STOPPED:
                 return
 
-    def _restart(self, attempt: int) -> Tuple[Optional[PredictorWorker], int]:
+    def _recover(self, episode: _FaultEpisode, attempt: int) -> Tuple[Any, int]:
+        """
+        Start the worker again after a GPU fault, once every worker of episode is
+        gone. The worker that hit the fault backs off as after any crash; the
+        others start at once and their restart is not counted against the policy.
+        Returns as _restart does.
+        """
+        # As long as a start may take: past it, a worker that never exits must not
+        # hold the GPU's other workers down for good.
+        episode = self._coordinator.wait_all_down(episode, self, self.start_timeout)
+        with self._lock:
+            if self._stopping.is_set():
+                return _STOPPED, attempt
+            pending = self._fault.current() if self._fault is not None else None
+            if pending is not None and pending is not episode and not pending.closed:
+                # Another fault came once this one was over: wait for it too.
+                return None, attempt
+            self._fault = None
+            while self._fault_reader.poll():
+                self._fault_reader.recv()
+            self._interrupt.clear()
+        # Only the workers that hit the fault back off. After an NVML report
+        # nobody did: they all follow the policy, so a GPU that keeps failing ends
+        # up given up on.
+        forced = bool(episode.origins) and self not in episode.origins
+        return self._restart(attempt, forced=forced)
+
+    def _restart(self, attempt: int, forced: bool = False) -> Tuple[Any, int]:
         """
         Start the worker again, backing off between failed starts.
 
-        Returns the new worker, or None if the supervisor stopped or gave up, and
-        the number of consecutive restarts so far.
+        Returns the new worker, None if a GPU fault came meanwhile, or _STOPPED if
+        the supervisor stopped or gave up; and the number of consecutive restarts
+        so far. A forced restart (a neighbour's GPU fault) starts without waiting
+        and without counting, until a start fails.
         """
         while True:
-            max_restarts = self.policy.max_restarts
-            if max_restarts is not None and attempt >= max_restarts:
-                with self._lock:
-                    self._gave_up = True
-                _logger.critical(
-                    "Worker is no longer restarted",
-                    extra={"predictor": self.spec.name, "restarts": attempt},
-                )
-                return None, attempt
-            delay = self.policy.delay(attempt)
-            attempt += 1
+            if forced:
+                delay = 0.0
+            else:
+                max_restarts = self.policy.max_restarts
+                if max_restarts is not None and attempt >= max_restarts:
+                    with self._lock:
+                        self._gave_up = True
+                    _logger.critical(
+                        "Worker is no longer restarted",
+                        extra={"predictor": self.spec.name, "restarts": attempt},
+                    )
+                    return _STOPPED, attempt
+                delay = self.policy.delay(attempt)
+                attempt += 1
             _logger.warning(
                 "Restarting worker",
                 extra={
@@ -1470,13 +2005,24 @@ class SupervisedWorker:
                     "delay": delay,
                 },
             )
-            if self._stopping.wait(delay):
-                return None, attempt
+            self._interrupt.wait(delay)
+            with self._lock:
+                if self._stopping.is_set():
+                    return _STOPPED, attempt
+                if self._fault is not None:
+                    return None, attempt
             try:
-                worker = _spawn(self.spec, self.start_timeout, abort=self._wake_reader)
+                worker = _spawn(
+                    self.spec,
+                    self.start_timeout,
+                    abort=[self._wake_reader, self._fault_reader],
+                )
             except _SpawnAborted:
-                return None, attempt
+                with self._lock:
+                    stopped = self._stopping.is_set()
+                return (_STOPPED if stopped else None), attempt
             except Exception as e:
+                forced = False
                 # Anything else (e.g. no file descriptors left) is retried too: a
                 # monitor that died here would leave the worker down for good.
                 is_start_error = isinstance(e, WorkerStartError)
@@ -1490,16 +2036,15 @@ class SupervisedWorker:
                 )
                 continue
             with self._lock:
-                if self._stopping.is_set():
-                    stopped = True
-                else:
-                    stopped = False
+                stopped = self._stopping.is_set()
+                faulted = not stopped and self._fault is not None
+                if not stopped and not faulted:
                     self._worker = worker
                     self.restarts += 1
-            if stopped:
+            if stopped or faulted:
                 # Without a thread: this may run while the interpreter exits.
                 worker.terminate(timeout=1.0)
-                return None, attempt
+                return (_STOPPED if stopped else None), attempt
             return worker, attempt
 
 
@@ -1525,6 +2070,10 @@ class WorkerSupervisor:
             if spec.name in self._workers:
                 raise ValueError(f"Duplicated predictor name: {spec.name}")
             self._workers[spec.name] = SupervisedWorker(spec, policy, start_timeout)
+        self._coordinator = _GPUFaultCoordinator(self._workers.values())
+        for worker in self._workers.values():
+            worker._coordinator = self._coordinator
+        self._fault_watcher: Optional[GPUFaultWatcher] = None
 
     def __getitem__(self, name: str) -> SupervisedWorker:
         return self._workers[name]
@@ -1547,6 +2096,9 @@ class WorkerSupervisor:
             self._warn_unenforced_limits()
             for worker in self._workers.values():
                 worker.start()
+            if any(worker.mps for worker in self._workers.values()):
+                self._fault_watcher = GPUFaultWatcher(self._coordinator.report_device)
+                self._fault_watcher.start()
         except BaseException:
             # Stopping a worker that never started only releases its resources.
             self.stop()
@@ -1568,10 +2120,20 @@ class WorkerSupervisor:
                 extra={"predictors": degraded},
             )
 
+    def is_ready(self) -> bool:
+        """
+        Whether every worker is running, and no GPU fault restart is under way
+        """
+        if self._coordinator.busy():
+            return False
+        return all(worker.is_available() for worker in self._workers.values())
+
     def stop(self, timeout: Optional[float] = None) -> None:
         """
         Stop every worker, in parallel. Safe to call more than once.
         """
+        if self._fault_watcher is not None:
+            self._fault_watcher.stop()
         _stop_all(
             list(self._workers.values()),
             self.stop_timeout if timeout is None else timeout,
@@ -1582,6 +2144,9 @@ class WorkerSupervisor:
             _RUNNING_SUPERVISORS.discard(self)
 
     def _terminate(self) -> None:
+        if self._fault_watcher is not None:
+            # Without joining its thread: this runs while the interpreter exits.
+            self._fault_watcher.stop(timeout=0)
         for worker in self._workers.values():
             worker.terminate(self.stop_timeout)
 
