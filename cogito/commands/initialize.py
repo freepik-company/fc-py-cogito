@@ -3,6 +3,7 @@ import re
 
 import click
 
+from cogito.commands._help import RootOptionsCommand
 from cogito.commands.scaffold import scaffold_predict_classes
 from cogito.core.config.file import (
     CONFIG_VERSION_MAP,
@@ -241,7 +242,7 @@ def _init_prompted(config_version: int) -> ConfigFile:
     return ConfigFile(cogito=cogito, config_version=config_version)
 
 
-@click.command()
+@click.command(cls=RootOptionsCommand)
 @click.option(
     "-s",
     "--scaffold",
