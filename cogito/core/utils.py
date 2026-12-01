@@ -8,7 +8,7 @@ import threading
 import time
 import traceback
 from inspect import Parameter, signature
-from typing import Any, Callable, Dict, Iterator, Optional, Union, get_type_hints
+from typing import Any, Callable, Dict, Iterator, List, Optional, Union, get_type_hints
 
 try:
     # Pydantic v2
@@ -80,9 +80,31 @@ def get_predictor_handler_return_type(
     # Get the return type of the predictor.predict method
     return_type = predictor.predict.__annotations__.get("return", Any)
 
+    return _result_response_model(
+        f"{name or predictor.__class__.__name__}Response", return_type
+    )
+
+
+def get_predictor_batch_return_type(
+    predictor: BasePredictor, name: Optional[str] = None
+):
+    """Response model of the predictor's predict_batch override.
+
+    The result is typed with the return hint of the concrete override, so an
+    ``async def predict_batch(...) -> List[R]`` validates ``List[R]``. The model
+    is named after name, the predictor's class name by default.
+    """
+    return_type = get_type_hints(type(predictor).predict_batch).get("return", List[Any])
+
+    return _result_response_model(
+        f"{name or predictor.__class__.__name__}BatchResponse", return_type
+    )
+
+
+def _result_response_model(model_name: str, return_type: Any):
     # Create a new dynamic type based on ResultResponse, with the correct module and annotated field
     return_class = type(
-        f"{name or predictor.__class__.__name__}Response",
+        model_name,
         (ResultResponse,),
         {
             "__annotations__": {
@@ -238,6 +260,19 @@ def wrap_handler(
 # It is only used to create the input model
 # class_name must be resolved outside of this function
 def create_request_model(descriptor, original_handler):
+    return _create_request_model(descriptor, original_handler, "Request")
+
+
+def create_batch_request_model(descriptor, predict_batch):
+    """Request model of a predict_batch override, named <class>BatchRequest.
+
+    One field per parameter of predict_batch, typed with its hints, e.g.
+    ``inputs: List[Item]``.
+    """
+    return _create_request_model(descriptor, predict_batch, "BatchRequest")
+
+
+def _create_request_model(descriptor, original_handler, suffix):
     sig = signature(original_handler)
     type_hints = get_type_hints(original_handler)
 
@@ -251,7 +286,7 @@ def create_request_model(descriptor, original_handler):
             if isinstance(default_value, Field):
                 default_value = default_value.default
         input_fields[name] = (param_type, Field(default=default_value))
-    input_model = create_model(f"{class_name}Request", **input_fields)
+    input_model = create_model(f"{class_name}{suffix}", **input_fields)
     return class_name, input_model
 
 
