@@ -94,7 +94,11 @@ def get_predictor_batch_return_type(
     ``async def predict_batch(...) -> List[R]`` validates ``List[R]``. The model
     is named after name, the predictor's class name by default.
     """
-    return_type = get_type_hints(type(predictor).predict_batch).get("return", List[Any])
+    predict_batch = type(predictor).predict_batch
+    _check_predict_batch_override(predict_batch)
+    return_type = get_type_hints(predict_batch, include_extras=True).get(
+        "return", List[Any]
+    )
 
     return _result_response_model(
         f"{name or predictor.__class__.__name__}BatchResponse", return_type
@@ -267,20 +271,36 @@ def create_batch_request_model(descriptor, predict_batch):
     """Request model of a predict_batch override, named <class>BatchRequest.
 
     One field per parameter of predict_batch, typed with its hints, e.g.
-    ``inputs: List[Item]``.
+    ``inputs: List[Item]``. Annotated metadata and Field(...) defaults are kept
+    whole, so ``Annotated[List[Item], Field(max_length=32)]`` and
+    ``List[Item] = Field(..., max_length=32)`` both cap the batch size.
     """
-    return _create_request_model(descriptor, predict_batch, "BatchRequest")
+    _check_predict_batch_override(predict_batch)
+    return _create_request_model(
+        descriptor, predict_batch, "BatchRequest", keep_constraints=True
+    )
 
 
-def _create_request_model(descriptor, original_handler, suffix):
+def _check_predict_batch_override(predict_batch):
+    if getattr(predict_batch, "__func__", predict_batch) is BasePredictor.predict_batch:
+        raise TypeError(
+            "The predictor does not override predict_batch: batch models are "
+            "built from the type hints of its own predict_batch"
+        )
+
+
+def _create_request_model(descriptor, original_handler, suffix, keep_constraints=False):
     sig = signature(original_handler)
-    type_hints = get_type_hints(original_handler)
+    type_hints = get_type_hints(original_handler, include_extras=keep_constraints)
 
     _, class_name = descriptor.split(":")
 
     input_fields = {}
     for name, param in sig.parameters.items():
         param_type = type_hints.get(name, Any)
+        if keep_constraints and isinstance(param.default, Field):
+            input_fields[name] = (param_type, param.default)
+            continue
         default_value = param.default if param.default != Parameter.empty else ...
         if not isinstance(default_value, type(...)):  # Comprueba si no es Ellipsis
             if isinstance(default_value, Field):
