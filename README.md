@@ -486,6 +486,8 @@ config_version: 2
 
 A config with a single predictor and no GPU resources runs it in process, as version 1 does. Several predictors, or any GPU resource, switch to **worker mode**: a gateway process serves one route per predictor and forwards each request to that predictor's worker. Routes, `start_timeout` and the per-predictor `/health-check` response are described in [Health Check Endpoint](#health-check-endpoint).
 
+To run one of the predictors outside the server, name it with `--predictor` in [`cogito-cli predict`](#predict) or `predictor=` in the [Predict Class](#predict-class). A predictor that declares GPU resources only runs under `cogito-cli run`.
+
 ### GPU Resources
 
 `resources` declares what a predictor needs from the GPUs. Every field is optional:
