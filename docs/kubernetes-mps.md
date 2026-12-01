@@ -78,7 +78,7 @@ kubectl get pods -n nvidia-device-plugin
 
 The simplest setup: every pod serves one predictor and takes one unit, and the plugin's daemon enforces the share. With `replicas: 2`, each pod gets at most half of the memory and half of the streaming multiprocessors of the GPU.
 
-Keep the predictor without `resources` (or with a version 1 config): a single predictor without GPU resources runs in process, as one MPS client with the daemon's limits. To cap it below its unit, give it `gpus: 1` and a `gpu_memory`/`gpu_compute` lower than `1 / replicas`; a higher value has no effect, because the daemon's lower limit wins.
+Keep the predictor without `resources` (or with a version 1 config): a single predictor without GPU resources runs in process, as one MPS client with the daemon's limits. To cap it below its unit, give it `gpus: 1` and a `gpu_memory` (a fraction) lower than `1 / replicas` or a `gpu_compute` (a whole percentage, `1` to `100`) lower than `100 / replicas`; with `replicas: 2`, below `0.5` and `50`. A higher value has no effect, because the daemon's lower limit wins.
 
 ```yaml
 apiVersion: apps/v1
@@ -129,48 +129,58 @@ The probes follow [Kubernetes Integration](../README.md#kubernetes-integration):
 A config version 2 with several predictors runs each one in its own worker process (see [Multi-Model Serving and GPU Sharing](../README.md#multi-model-serving-and-gpu-sharing)). In a pod with one MPS unit:
 
 - Each worker is an MPS client, capped by the daemon at `1 / replicas` of the memory and `100 / replicas` percent of the compute.
-- Each worker is also capped by its own `gpu_memory` and `gpu_compute`, which cogito passes to MPS. Values above `1 / replicas` are lowered to the daemon's.
-- Nothing caps the pod as a whole: two workers can use twice its unit. To keep the pod within its unit, make the `gpu_memory` of its predictors add up to at most `1 / replicas`, and likewise their `gpu_compute` to at most `100 / replicas` (compute above that is not an error, only contention with the other pods on the GPU).
+- Each worker is also capped by its own `gpu_memory` (a fraction of the GPU memory) and `gpu_compute` (a whole percentage, `1` to `100`), which cogito passes to MPS. A `gpu_memory` above `1 / replicas` or a `gpu_compute` above `100 / replicas` is lowered to the daemon's; with `replicas: 2`, `0.5` and `50`.
+- Nothing caps the pod as a whole: two workers can use twice its unit. To keep the pod within its unit, make the `gpu_memory` of its predictors add up to at most `1 / replicas`, and their `gpu_compute` to at most `100 / replicas` (compute above that is not an error, only contention with the other pods on the GPU).
 
 Give each predictor a fraction of `gpus` together with its caps. Cogito then starts every worker with `CUDA_VISIBLE_DEVICES` set to the GPU it is placed on, and that is what lets it pass the MPS memory limit: a worker started without `CUDA_VISIBLE_DEVICES` (the device plugin sets `NVIDIA_VISIBLE_DEVICES`, not `CUDA_VISIBLE_DEVICES`) gets no MPS memory limit, only PyTorch's.
 
-With `replicas: 2`, a pod serving two predictors within its half of the GPU:
+With `replicas: 2`, to serve [`examples/multi-model`](../examples/multi-model) within the pod's half of the GPU, change only the `resources` of its two predictors in `examples/multi-model/cogito.yaml` (the rest of the file stays as it is):
 
 ```yaml
-cogito:
-  predictors:
-  - name: classifier
-    class: classifier:Predictor
-    resources:
+    resources:           # classifier
       gpus: 0.5
-      gpu_memory: 0.25   # 0.25 + 0.25 <= 1 / replicas
-      gpu_compute: 25    # 25 + 25 <= 100 / replicas
-  - name: embedder
-    class: embedder:Predictor
-    resources:
+      gpu_memory: 0.25   # 0.25 + 0.25 <= 1 / replicas = 0.5
+      gpu_compute: 25    # 25 + 25 <= 100 / replicas = 50
+```
+
+```yaml
+    resources:           # embedder
       gpus: 0.5
       gpu_memory: 0.25
       gpu_compute: 25
-  server:
-    # ... as in examples/multi-model/cogito.yaml
-config_version: 2
 ```
 
-The Deployment is the one of Pattern A. A fatal GPU fault in one worker can break every MPS client on that GPU, including the workers of other pods: cogito restarts the workers of its own pod on that GPU together (see [Enforcement Modes](../README.md#enforcement-modes)), but the other pods are on their own.
+The Deployment is the one of Pattern A, with this project in the image. A fatal GPU fault in one worker can break every MPS client on that GPU, including the workers of other pods: cogito restarts the workers of its own pod on that GPU together (see [Enforcement Modes](../README.md#enforcement-modes)), but the other pods are on their own.
 
 ## Checking that a Pod Runs Under MPS
 
+Two different things to check: that cogito **detects** the MPS daemon, and that the caps it asks for are **applied**.
+
+**Detection.** Cogito treats MPS as running when `$CUDA_MPS_PIPE_DIRECTORY/control` exists and is a FIFO or a socket:
+
 ```bash
-kubectl exec <pod> -- sh -c 'echo $CUDA_MPS_PIPE_DIRECTORY; ls -l $CUDA_MPS_PIPE_DIRECTORY/control'
-# the control pipe must exist (a "p" or "s" file type)
-kubectl logs <pod> | grep 'GPU limits are not enforced'
-# no output: the predictors' limits are enforced by MPS
-kubectl port-forward <pod> 8000:8000 &
-curl -s localhost:8000/resources
-# predictors.<name>.allocation shows gpu_memory_limit (bytes) and gpu_compute
+kubectl exec <pod> -- sh -c 'echo "$CUDA_MPS_PIPE_DIRECTORY"; ls -l "$CUDA_MPS_PIPE_DIRECTORY/control"'
+# the directory is set and "control" is a pipe ("p") or a socket ("s")
 ```
 
-Deploying [`examples/multi-model`](../examples/multi-model) this way, each response shows `mps_active_thread_percentage` set to its predictor's `gpu_compute`; it is empty when the pod is not under MPS.
+A pipe left behind by a daemon that was killed still counts, so this shows that cogito will pass the caps to MPS, not that a daemon enforces them.
+
+**The degraded-mode warning.** `GPU limits are not enforced: CUDA MPS is not running (degraded mode)` in the pod's logs means at least one predictor's caps are not enforced: fix that first. Its absence proves nothing by itself: it is also absent when no predictor declares `gpu_memory` or `gpu_compute`, or when the workers hide every GPU.
+
+```bash
+kubectl logs <pod> | grep 'GPU limits are not enforced'
+```
+
+**The caps each worker was started with.** `/resources` lists, per predictor, the devices it was placed on and the caps cogito computed (`gpu_memory_limit` in bytes, `gpu_compute` in `(0, 1]`):
+
+```bash
+kubectl port-forward <pod> 8000:8000 &
+curl -s localhost:8000/resources
+```
+
+With [`examples/multi-model`](../examples/multi-model), each response also shows the worker's own environment: `cuda_visible_devices`, which must not be empty for the MPS memory cap to be set, and `mps_active_thread_percentage`, set to the predictor's `gpu_compute` under MPS and empty otherwise. These are what cogito asked for; the daemon still applies the lower of its own limit and that value.
+
+**Whether the caps hold.** Only an allocation or a load that hits them shows it. [`scripts/validate_gpu_limits.py`](../scripts/validate_gpu_limits.py) does that (see [Validating GPU Limits on a Real GPU](../README.md#validating-gpu-limits-on-a-real-gpu)): run it in a pod that gets one MPS unit, from an image with a cogito checkout and `torch`. Every worker it starts is also capped by the daemon at the unit's share, so size `--cap-mb` for it: its uncapped worker allocates one and a half times `--cap-mb`, which must fit in `total / replicas`, and its compute check compares a `0.25` share with a worker that has the unit's share, not the whole GPU (with `replicas: 4` or more, `0.25` is no lower than that share and the compute check cannot pass).
 
 ## MPS vs Time-Slicing vs MIG
 
