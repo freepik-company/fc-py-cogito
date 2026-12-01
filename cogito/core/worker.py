@@ -1622,11 +1622,9 @@ class SupervisedWorker:
     gone: while it is still up, they back off without counting against
     max_restarts, and each attempt logs the workers still up. Once it exits, or once
     a start succeeds, they count again. WorkerSupervisor.is_ready() is False
-    meanwhile, with no time limit: a worker stuck in the driver only goes away with
-    the container, so giving up would not recover anything either. The gateway's
-    /health-check does not reflect this: it only reads the readiness file, written
-    once at startup. Until it does, the only signal is the ERROR logged on every
-    attempt, naming the workers still up.
+    meanwhile, so the gateway's /health-check returns 503 for the platform to act
+    on. There is no time limit: a worker stuck in the driver only goes away with
+    the container, so giving up would not recover anything either.
     """
 
     def __init__(
