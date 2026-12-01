@@ -1113,7 +1113,7 @@ This approach ensures that traffic is only directed to your service when it's fu
 
 - **URL**: `/resources`
 - **Method**: `GET`
-- **Description**: Lists the GPUs this process may use with their current memory and utilisation, and, for each predictor, its GPU allocation and the device memory its process uses, all read from NVML. It needs the `cogito[gpu]` extra; on a CPU-only host, or without the extra, `devices` is empty.
+- **Description**: Lists the GPUs this process may use with their current memory and utilisation, and, for each predictor, its GPU allocation and the device memory its process uses, all read from NVML. It needs the `cogito[gpu]` extra; on a CPU-only host, or without the extra, `devices` is empty. The GPUs are the ones found at startup, the ones predictors are placed on: a GPU NVML can no longer read stays listed, with `memory.used`, `memory.free` and `utilization` set to `null`. One NVML read runs at a time and its response is served again for a second, so polling the endpoint, or an NVML call that hangs, never holds more than one thread. Like `/metrics`, it has no authentication and lists GPU UUIDs and process PIDs: keep it off public ingress.
 - **Response** (`200 OK`):
   ```json
   {
@@ -1140,8 +1140,8 @@ This approach ensures that traffic is only directed to your service when it's fu
     }
   }
   ```
-- **Allocation**: in worker mode, what the predictor's worker was started with: its `resources.gpus`, the devices it was placed on (`null` with `gpus: 0`, when it inherits the GPUs of the gateway), its memory cap in bytes per device and its compute share in (0, 1]. In process it is `null`: the predictor uses the GPUs of the process.
-- **Usage**: the PID of the predictor's process (its worker, or the gateway in process) and the device memory NVML reports for it, summed over its GPUs. `gpu_memory_used` is `null` when NVML does not list that PID: in a container without the host's PID namespace, under CUDA MPS, or before the process uses a GPU. A GPU NVML cannot read keeps its `memory.total` with `used`, `free` and `utilization` set to `null`.
+- **Allocation**: in worker mode, what the predictor's worker was started with: its `resources.gpus`, the devices it sees, its memory cap in bytes per device and its compute share in (0, 1]. `devices` are NVML indices, the same as `devices[].index` (workers run with `CUDA_DEVICE_ORDER=PCI_BUS_ID`); it is `null` only for a predictor with `gpus: 0` and no `gpu_memory` or `gpu_compute`, which inherits the GPUs of the gateway. With a cap, it lists every GPU it inherits. In process `allocation` is `null`: the predictor uses the GPUs of the process.
+- **Usage**: the PID of the predictor's process (its worker, or the gateway in process) and the device memory NVML reports for it, summed over the GPUs it sees. `gpu_memory_used` is never a partial total: it is `null` when one of those GPUs cannot be read or NVML cannot list its processes, when NVML cannot tell the memory of the PID, when NVML does not list the PID (under CUDA MPS, or before the process uses a GPU), and always when cogito runs outside the host's PID namespace (a container without `hostPID`), where its PIDs cannot be matched with the host PIDs NVML reports. Only the predictor's own process counts: GPU work done in its child processes (e.g. a vLLM engine core, `torch.multiprocessing` workers) is not included.
 
 #### Version Endpoint
 

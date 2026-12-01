@@ -1,6 +1,7 @@
 import asyncio
 import os
 import re
+import time
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from fastapi import Request, Response
@@ -9,7 +10,13 @@ from prometheus_client import generate_latest
 
 from cogito._version import __version__
 from cogito.core.utils import is_ready
-from cogito.gpu import GPUUsage, gpu_inventory, gpu_usage
+from cogito.gpu import (
+    GPUInventory,
+    GPUUsage,
+    gpu_inventory,
+    gpu_usage,
+    host_pid_namespace,
+)
 
 
 def create_health_check_handler(readiness_file: str, supervisor=None) -> Callable:
@@ -55,22 +62,38 @@ async def version_handler(request: Request) -> JSONResponse:
     return JSONResponse({"version": __version__})
 
 
+# How long a /resources response is served again before NVML is read anew.
+RESOURCES_CACHE_SECONDS = 1.0
+
+
 def create_resources_handler(config, supervisor=None) -> Callable:
     """
     Build the /resources handler: the GPUs this process may use with their current
     usage, and each predictor's allocation and usage, read from NVML.
 
-    In worker mode the allocation of a predictor is the one its worker was started
-    with; in process there is none, the predictor uses the GPUs of the process.
-    A predictor's usage is the device memory NVML reports for its process. It is
-    None when NVML does not list that PID, e.g. in a container without the host's
-    PID namespace, or under CUDA MPS. On a CPU-only host, or without the
-    cogito[gpu] extra, devices is empty.
+    The GPUs are the ones found when the handler is built, at startup, the same
+    ones predictors are placed on: a GPU NVML can no longer read stays listed,
+    without usage. In worker mode the allocation of a predictor is the one its
+    worker was started with; in process there is none, the predictor uses the GPUs
+    of the process.
+
+    A predictor's usage is the device memory NVML reports for its process, summed
+    over its GPUs. It is None when it cannot be told whole: a GPU of the predictor
+    NVML cannot read, NVML not listing the PID (e.g. under CUDA MPS) or a process
+    outside the host's PID namespace, whose PIDs NVML's cannot be matched with.
+
+    One NVML read runs at a time and its response is served again for
+    RESOURCES_CACHE_SECONDS, so callers polling the endpoint, or an NVML call that
+    hangs, hold at most one thread of the executor /health-check shares.
     """
+    inventory = gpu_inventory()
+    indices = [device.index for device in inventory.devices]
+    lock = asyncio.Lock()
+    cached: Dict[str, Any] = {}
 
     def resources() -> Dict[str, Any]:
-        inventory = gpu_inventory()
-        usage = gpu_usage([device.index for device in inventory.devices])
+        usage = gpu_usage(indices)
+        own_pids = host_pid_namespace()
         devices = [
             {
                 "index": device.index,
@@ -81,33 +104,44 @@ def create_resources_handler(config, supervisor=None) -> Callable:
             for device in inventory.devices
         ]
 
+        def process_usage(pid, visible) -> Dict[str, Any]:
+            if not own_pids:
+                return {"pid": pid, "gpu_memory_used": None}
+            return _process_usage(pid, _device_indices(visible, inventory), usage)
+
         predictors = {}
         if supervisor is None:
             for name in _in_process_predictors(config):
                 predictors[name] = {
                     "allocation": None,
-                    "usage": _process_usage(os.getpid(), usage),
+                    "usage": process_usage(os.getpid(), None),
                 }
         else:
             for worker in supervisor:
                 spec = worker.spec
+                visible = _visible_devices(spec.cuda_visible_devices)
                 predictors[spec.name] = {
                     "allocation": {
                         "gpus": config.cogito.get_predictor_config(
                             spec.name
                         ).get_resources.gpus,
-                        "devices": _visible_devices(spec.cuda_visible_devices),
+                        "devices": visible,
                         "cuda_visible_devices": spec.cuda_visible_devices,
                         "gpu_memory_limit": spec.gpu_memory_limit,
                         "gpu_compute": spec.gpu_compute,
                     },
-                    "usage": _process_usage(worker.pid, usage),
+                    "usage": process_usage(worker.pid, visible),
                 }
         return {"devices": devices, "predictors": predictors}
 
     async def resources_handler(request: Request) -> JSONResponse:
-        # NVML calls block; run them off the event loop thread.
-        return JSONResponse(await asyncio.to_thread(resources))
+        async with lock:
+            now = time.monotonic()
+            if "body" not in cached or now - cached["at"] >= RESOURCES_CACHE_SECONDS:
+                # NVML calls block; run them off the event loop thread.
+                cached["body"] = await asyncio.to_thread(resources)
+                cached["at"] = time.monotonic()
+            return JSONResponse(cached["body"])
 
     return resources_handler
 
@@ -134,19 +168,34 @@ def _device_usage(total: int, usage: Optional[GPUUsage]) -> Dict[str, Any]:
     }
 
 
-def _process_usage(pid: Optional[int], usage: Dict[int, GPUUsage]) -> Dict[str, Any]:
-    """The device memory NVML reports for pid, summed over every GPU"""
-    used: Optional[int] = None
-    if pid is not None:
-        for device in usage.values():
-            if pid not in device.processes:
-                continue
-            memory = device.processes[pid]
-            if memory is None:
-                used = None
-                break
-            used = (used or 0) + memory
-    return {"pid": pid, "gpu_memory_used": used}
+def _process_usage(
+    pid: Optional[int],
+    devices: Optional[List[int]],
+    usage: Dict[int, GPUUsage],
+) -> Dict[str, Any]:
+    """
+    The device memory NVML reports for pid on the GPUs devices, summed; None when
+    any of them cannot be told (devices None, a GPU without usage or without its
+    process list, or the PID's memory unknown on one of them).
+    """
+    if pid is None or devices is None:
+        return {"pid": pid, "gpu_memory_used": None}
+    used: Optional[int] = 0
+    found = False
+    for index in devices:
+        device = usage.get(index)
+        if device is None or device.processes is None:
+            return {"pid": pid, "gpu_memory_used": None}
+        if pid not in device.processes:
+            continue
+        found = True
+        memory = device.processes[pid]
+        if memory is None:
+            return {"pid": pid, "gpu_memory_used": None}
+        used += memory
+    # Not on any of its GPUs: NVML does not list it (e.g. under CUDA MPS), or it
+    # uses none yet.
+    return {"pid": pid, "gpu_memory_used": used if found else None}
 
 
 def _visible_devices(
@@ -160,6 +209,26 @@ def _visible_devices(
         for entry in (entry.strip() for entry in cuda_visible_devices.split(","))
         if entry
     ]
+
+
+def _device_indices(visible, inventory: GPUInventory) -> Optional[List[int]]:
+    """
+    The NVML indices of the GPUs a process sees: every GPU of the inventory when
+    it inherits them (visible None), else its entries, an NVML index or a UUID
+    prefix; None when an entry names no single GPU of the inventory.
+    """
+    if visible is None:
+        return [device.index for device in inventory.devices]
+    indices = []
+    for entry in visible:
+        if isinstance(entry, int):
+            matches = [d.index for d in inventory.devices if d.index == entry]
+        else:
+            matches = [d.index for d in inventory.devices if d.uuid.startswith(entry)]
+        if len(matches) != 1:
+            return None
+        indices.append(matches[0])
+    return indices
 
 
 def _in_process_predictors(config) -> List[str]:

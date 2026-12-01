@@ -332,9 +332,9 @@ class Application:
                 "GPU resources endpoint. Lists the GPUs this process may use with "
                 "their current memory and utilisation, and each predictor's GPU "
                 "allocation (in worker mode) and the device memory NVML reports "
-                "for its process (null when NVML does not list it, e.g. in a "
-                "container without the host's PID namespace or under CUDA MPS). "
-                "devices is empty on a CPU-only host."
+                "for its process (null when it cannot be told whole, e.g. a GPU "
+                "NVML cannot read, CUDA MPS, or outside the host's PID "
+                "namespace). devices is empty on a CPU-only host."
             ),
             tags=["resources"],
         )

@@ -143,7 +143,7 @@ TWO_GPUS = GPUInventory(
 )
 
 
-def _install_gpus(monkeypatch, inventory, usage):
+def _install_gpus(monkeypatch, inventory, usage, host_pid_namespace=True):
     asked = []
 
     def fake_usage(indices):
@@ -152,7 +152,18 @@ def _install_gpus(monkeypatch, inventory, usage):
 
     monkeypatch.setattr(handlers, "gpu_inventory", lambda: inventory)
     monkeypatch.setattr(handlers, "gpu_usage", fake_usage)
+    monkeypatch.setattr(handlers, "host_pid_namespace", lambda: host_pid_namespace)
     return asked
+
+
+def _gpu(processes, used=0):
+    return GPUUsage(
+        memory_used=used,
+        memory_free=48 * GB - used,
+        utilization_gpu=None,
+        utilization_memory=None,
+        processes=processes,
+    )
 
 
 def _config(gpus):
@@ -320,14 +331,8 @@ def test_resources_hides_a_process_memory_nvml_cannot_tell(monkeypatch):
 def test_resources_in_process_has_no_allocation(monkeypatch):
     pid = 4242
     monkeypatch.setattr(handlers.os, "getpid", lambda: pid)
-    usage = GPUUsage(
-        memory_used=GB,
-        memory_free=47 * GB,
-        utilization_gpu=1,
-        utilization_memory=1,
-        processes={pid: GB},
-    )
-    _install_gpus(monkeypatch, TWO_GPUS, {0: usage})
+    # In process it sees every GPU: its usage adds them up.
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({pid: GB}), 1: _gpu({})})
 
     body = _call_resources(_config({"echo": 0}))
 
@@ -345,3 +350,104 @@ def test_resources_in_process_with_a_v1_config_names_the_predictor_class(
     body = _call_resources(config)
 
     assert list(body["predictors"]) == ["predict:Predictor"]
+
+
+def test_resources_hides_a_partial_total_when_a_gpu_of_the_predictor_is_unreadable(
+    monkeypatch,
+):
+    # GPU 1 has no usage (NVML cannot read it) and the predictor spans both.
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({7: GB})})
+    supervisor = ResourcesSupervisor(
+        [(_spec("big", "0,1"), 7), (_spec("small", "0"), 8)]
+    )
+
+    body = _call_resources(_config({"big": 2, "small": 0.5}), supervisor)
+
+    assert body["predictors"]["big"]["usage"] == {"pid": 7, "gpu_memory_used": None}
+    # NVML does not list PID 8 on its GPU: no reading, not 0 bytes.
+    assert body["predictors"]["small"]["usage"] == {"pid": 8, "gpu_memory_used": None}
+
+
+def test_resources_hides_a_partial_total_when_a_process_list_failed(monkeypatch):
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({7: GB}), 1: _gpu(None)})
+    supervisor = ResourcesSupervisor(
+        [(_spec("big", "0,1"), 7), (_spec("left", "0"), 7)]
+    )
+
+    body = _call_resources(_config({"big": 2, "left": 1}), supervisor)
+
+    assert body["predictors"]["big"]["usage"]["gpu_memory_used"] is None
+    # Only its own GPUs count: GPU 1 failing does not hide GPU 0's reading.
+    assert body["predictors"]["left"]["usage"]["gpu_memory_used"] == GB
+
+
+def test_resources_reads_a_uuid_entry_as_its_gpu(monkeypatch):
+    _install_gpus(monkeypatch, TWO_GPUS, {0: _gpu({}), 1: _gpu({7: GB})})
+    supervisor = ResourcesSupervisor(
+        [(_spec("sdxl", "GPU-1"), 7), (_spec("lost", "GPU-9"), 8)]
+    )
+
+    body = _call_resources(_config({"sdxl": 1, "lost": 1}), supervisor)
+
+    assert body["predictors"]["sdxl"]["allocation"]["devices"] == ["GPU-1"]
+    assert body["predictors"]["sdxl"]["usage"]["gpu_memory_used"] == GB
+    assert body["predictors"]["lost"]["usage"]["gpu_memory_used"] is None
+
+
+def test_resources_outside_the_host_pid_namespace_shows_no_process_memory(
+    monkeypatch,
+):
+    # PID 7 here may be another process's host PID 7: never matched.
+    _install_gpus(
+        monkeypatch, TWO_GPUS, {0: _gpu({7: GB}), 1: _gpu({})}, host_pid_namespace=False
+    )
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "0"), 7)])
+
+    body = _call_resources(_config({"sdxl": 1}), supervisor)
+
+    assert body["predictors"]["sdxl"]["usage"] == {"pid": 7, "gpu_memory_used": None}
+    # Device usage does not depend on PIDs.
+    assert body["devices"][0]["memory"]["used"] == 0
+
+
+def test_resources_reads_the_inventory_once_at_startup(monkeypatch):
+    reads = []
+
+    def inventory():
+        reads.append(1)
+        return TWO_GPUS
+
+    _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "gpu_inventory", inventory)
+    monkeypatch.setattr(handlers, "RESOURCES_CACHE_SECONDS", 0)
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    for _ in range(3):
+        asyncio.run(handler(MagicMock()))
+
+    assert reads == [1]
+
+
+def test_resources_runs_one_nvml_read_at_a_time_and_caches_it(monkeypatch):
+    asked = _install_gpus(monkeypatch, TWO_GPUS, {})
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    async def scenario():
+        return await asyncio.gather(*(handler(MagicMock()) for _ in range(5)))
+
+    responses = asyncio.run(scenario())
+    asyncio.run(handler(MagicMock()))
+
+    assert len(asked) == 1
+    assert len({response.body for response in responses}) == 1
+
+
+def test_resources_reads_nvml_again_once_the_cache_expires(monkeypatch):
+    asked = _install_gpus(monkeypatch, TWO_GPUS, {})
+    monkeypatch.setattr(handlers, "RESOURCES_CACHE_SECONDS", 0)
+    handler = create_resources_handler(_config({"echo": 0}))
+
+    asyncio.run(handler(MagicMock()))
+    asyncio.run(handler(MagicMock()))
+
+    assert len(asked) == 2

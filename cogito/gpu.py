@@ -37,7 +37,8 @@ memory) through NVML, with the pynvml module of the optional cogito[gpu] extra
 the host is CPU-only.
 
 gpu_usage() reads the current memory, utilisation and compute processes of the
-GPUs given, through NVML too, and is empty in the same cases.
+GPUs given, through NVML too, and is empty in the same cases. host_pid_namespace()
+tells whether the PIDs NVML reports are this process's own.
 
 cogito never depends on torch: without it apply_memory_limit() does nothing.
 """
@@ -442,17 +443,17 @@ class GPUUsage:
     utilization_memory are the percent of time, over NVML's last sample period,
     the GPU computed and its memory was read or written; None when NVML does not
     report them (e.g. a GPU in MIG mode). processes maps the PID of every compute
-    process on the GPU to the device memory it uses, in bytes; None when NVML does
-    not report it (e.g. under some drivers, or a process outside this PID
-    namespace). The PIDs are the ones NVML sees: in a container without the host's
-    PID namespace they may not match this process's view.
+    process on the GPU to the device memory it uses, in bytes, None for a PID when
+    NVML cannot tell the memory of one of its entries; processes itself is None
+    when NVML cannot list them, which is not the same as a GPU with none. The PIDs
+    are the ones NVML sees, host PIDs: see host_pid_namespace().
     """
 
     memory_used: int
     memory_free: int
     utilization_gpu: Optional[int]
     utilization_memory: Optional[int]
-    processes: Dict[int, Optional[int]]
+    processes: Optional[Dict[int, Optional[int]]]
 
 
 def gpu_usage(indices: List[int]) -> Dict[int, GPUUsage]:
@@ -512,23 +513,48 @@ def gpu_usage(indices: List[int]) -> Dict[int, GPUUsage]:
     return usage
 
 
-def _compute_processes(pynvml, handle, index: int) -> Dict[int, Optional[int]]:
+def _compute_processes(
+    pynvml, handle, index: int
+) -> Optional[Dict[int, Optional[int]]]:
     try:
         processes = pynvml.nvmlDeviceGetComputeRunningProcesses(handle)
     except Exception:
         _logger.debug("No compute processes for GPU %d", index, exc_info=True)
-        return {}
+        return None
     memory: Dict[int, Optional[int]] = {}
+    unknown = set()
     for process in processes:
+        pid = int(process.pid)
         used = getattr(process, "usedGpuMemory", None)
         # NVML reports NVML_VALUE_NOT_AVAILABLE (pynvml: None, or 2**64 - 1 in
-        # older bindings) when it cannot tell the memory of a process.
+        # older bindings) when it cannot tell the memory of a process. One unknown
+        # entry makes the PID's total unknown: a partial sum would understate it.
         if used is None or used >= 2**64 - 1:
-            memory.setdefault(int(process.pid), None)
-            continue
-        previous = memory.get(int(process.pid)) or 0
-        memory[int(process.pid)] = previous + int(used)
+            unknown.add(pid)
+            memory[pid] = None
+        elif pid not in unknown:
+            memory[pid] = memory.get(pid, 0) + int(used)
     return memory
+
+
+# The inode of the initial (host) PID namespace, PROC_PID_INIT_INO in Linux.
+_HOST_PID_NAMESPACE = "pid:[4026531836]"
+
+
+def host_pid_namespace() -> bool:
+    """
+    Whether this process runs in the host's PID namespace, where its PIDs are the
+    ones NVML reports. In a container with its own PID namespace a local PID may
+    equal the host PID of an unrelated process, so NVML's PIDs cannot be matched
+    with it. Outside Linux there are no PID namespaces; on Linux, a namespace that
+    cannot be read counts as a foreign one. It never raises.
+    """
+    if not sys.platform.startswith("linux"):
+        return True
+    try:
+        return os.readlink("/proc/self/ns/pid") == _HOST_PID_NAMESPACE
+    except OSError:
+        return False
 
 
 def _nvml_devices() -> List[GPUDevice]:
