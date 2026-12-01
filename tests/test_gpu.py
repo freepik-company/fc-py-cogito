@@ -1097,3 +1097,37 @@ def test_gpu_usage_callers_keep_their_own_utilisation_window(utilization_nvml, c
 
     # The second caller's read does not move the first one's window.
     assert nvml.since == [(0, 99_000_000), (0, 100_000_000), (0, 100_000_000)]
+
+
+class CursorNvml(FakeUtilizationNvml):
+    """Returns only the samples after the cursor it is given, as NVML does."""
+
+    def nvmlDeviceGetProcessUtilization(self, handle, timeStamp):
+        self.since.append((handle, timeStamp))
+        samples = [
+            sample for sample in self.samples.get(handle, []) if sample[1] > timeStamp
+        ]
+        if not samples:
+            raise FakeNvmlError(self.NVML_ERROR_NOT_FOUND)
+        return [
+            types.SimpleNamespace(pid=pid, timeStamp=at, smUtil=sm, memUtil=0)
+            for pid, at, sm in samples
+        ]
+
+
+def test_gpu_usage_never_returns_a_sample_twice(monkeypatch, clock):
+    # Taken while the first call ran: after the time read before it.
+    nvml = CursorNvml(THREE_GPUS, samples={0: [(7, 100_500_000, 40)]})
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    clock.extend([100.0, 100.2])
+    read_at = {}
+
+    first = gpu_usage([0], read_at)[0].process_utilization
+    second = gpu_usage([0], read_at)[0].process_utilization
+
+    assert first == {7: 40}
+    # No new sample: nothing to export, not the same sample again.
+    assert second == {}
+    assert nvml.since == [(0, 99_000_000), (0, 100_500_000)]
+    # The cursor never goes back to the later, earlier clock reading.
+    assert read_at == {0: 100_500_000}

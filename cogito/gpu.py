@@ -579,13 +579,17 @@ def _process_utilization(
             _logger.debug("No process utilisation for GPU %d", index, exc_info=True)
             return None
         samples = []
-    # Only once NVML answered: a failed read leaves its samples to the next one.
-    read_at[index] = now
     latest: Dict[int, Tuple[int, Optional[int]]] = {}
+    newest = now
     for sample in samples:
         pid, at, sm = int(sample.pid), int(sample.timeStamp), int(sample.smUtil)
+        newest = max(newest, at)
         if pid not in latest or at >= latest[pid][0]:
             latest[pid] = (at, sm if 0 <= sm <= 100 else None)
+    # Only once NVML answered: a failed read leaves its samples to the next one.
+    # Past every sample returned, even one taken while the call ran (after now),
+    # so the next read never returns it again; never back.
+    read_at[index] = max(newest, read_at.get(index, newest))
     return {pid: sm for pid, (_at, sm) in latest.items()}
 
 
