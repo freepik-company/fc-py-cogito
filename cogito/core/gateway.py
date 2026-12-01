@@ -2,11 +2,16 @@
 What the gateway runs in worker mode: one worker per predictor of the config.
 
 build_worker_specs() turns each predictor's threads and resources into the
-WorkerSpec of its worker, placing its GPU request with cogito.scheduler.
+WorkerSpec of its worker, placing its GPU request with cogito.scheduler, and
+forward_to_worker() builds the function a predictor's route calls instead of its
+predict(): same signature, run in the predictor's worker.
 """
 
+import functools
+import importlib
+import inspect
 import logging
-from typing import List, Optional
+from typing import Any, Callable, List, Optional
 
 from cogito.core.config.file import ConfigFile
 from cogito.core.worker import WorkerSpec
@@ -81,3 +86,35 @@ def build_worker_specs(
             )
         )
     return specs
+
+
+def load_predictor_class(class_path: str) -> type:
+    """
+    Import the predictor class without creating it: the gateway only reads the
+    signature of its predict(), the worker loads and sets up the predictor.
+    """
+    path, class_name = class_path.split(":")
+    module = importlib.import_module(path)
+    if not hasattr(module, class_name):
+        raise AttributeError(f"Class {class_name} not found in module {path}")
+    return getattr(module, class_name)
+
+
+def forward_to_worker(supervisor, name: str, predictor_class: type) -> Callable:
+    """
+    An async function with the signature and annotations of predictor_class's
+    predict() (without self) that runs the prediction in the worker of predictor
+    name, so wrap_handler builds the same request and response models as
+    in-process.
+    """
+    predict = predictor_class.predict
+    signature = inspect.signature(predict)
+
+    @functools.wraps(predict)
+    async def forward(**inputs: Any) -> Any:
+        return await supervisor[name].predict(inputs)
+
+    forward.__signature__ = signature.replace(
+        parameters=list(signature.parameters.values())[1:]
+    )
+    return forward

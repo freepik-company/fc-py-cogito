@@ -27,8 +27,8 @@ class WorkerModeRequiredError(ValueError):
     def __init__(self):
         super().__init__(
             "This configuration needs worker mode (more than one predictor, or "
-            "GPU resources declared), which cogito does not run yet: only a "
-            "single predictor without GPU resources runs in process"
+            "GPU resources declared): serve it with cogito run, since predictions "
+            "outside the server only run a single predictor without GPU resources"
         )
 
 
