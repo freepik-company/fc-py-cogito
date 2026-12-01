@@ -43,6 +43,7 @@ from cogito.core.gateway import (
     build_worker_specs,
     forward_to_worker,
     load_predictor_class,
+    predictor_threads,
 )
 from cogito.core.logging import get_logger
 from cogito.core.models import BasePredictor
@@ -254,7 +255,7 @@ class Application:
                 original_handler=forward_to_worker(
                     self.supervisor, predictor.name, predictor_class
                 ),
-                semaphore=asyncio.Semaphore(predictor.get_threads),
+                semaphore=asyncio.Semaphore(predictor_threads(self.config, predictor)),
                 response_model=response_model,
                 config=self.config,
             )

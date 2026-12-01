@@ -26,6 +26,7 @@ from cogito.core.exceptions import (
     NoThreadsAvailableError,
     BadRequestError,
     PredictorOutOfMemoryError,
+    WorkerPredictionError,
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
@@ -136,6 +137,14 @@ def wrap_handler(
                 ):
                     # Answered by their exception handlers.
                     raise
+                except WorkerPredictionError as e:
+                    # Failed in a worker: answer as in process, with the
+                    # predictor's own message and traceback.
+                    logging.exception("predictor handler invocation failed")
+                    return ErrorResponse(
+                        message=e.message,
+                        traceback=e.traceback if return_traceback else None,
+                    ).to_json_response()
                 except Exception as e:
                     logging.exception("predictor handler invocation failed")
                     # todo Count failed requests

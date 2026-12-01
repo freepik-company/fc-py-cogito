@@ -3,13 +3,18 @@ import json
 import multiprocessing
 import sys
 import textwrap
+import time
 
 import pytest
 
 from cogito.core import gateway, worker
 from cogito.core.app import Application
 from cogito.core.config.file import ConfigFile
-from cogito.core.exceptions import WorkerTimeoutError, WorkerUnavailableError
+from cogito.core.exceptions import (
+    WorkerPredictionError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
 from cogito.gpu import GPUDevice, GPUInventory
 
 GB = 1024**3
@@ -311,6 +316,7 @@ V2_MULTI_CONFIG = textwrap.dedent(
         fastapi: {{host: 127.0.0.1, port: 8000}}
         cache_dir: {cache_dir}
         readiness_file: {cache_dir}/readiness.lock
+        return_traceback_on_response: {return_traceback}
       predictors:
         - name: upper
           class: {upper}:Predictor
@@ -333,11 +339,14 @@ def two_predictors(tmp_path, monkeypatch):
         (tmp_path / f"{module}.py").write_text(source)
     monkeypatch.syspath_prepend(str(tmp_path))
 
-    def write(times="cogito_app_times_predictor"):
+    def write(times="cogito_app_times_predictor", return_traceback=False):
         config_path = tmp_path / "cogito.yaml"
         config_path.write_text(
             V2_MULTI_CONFIG.format(
-                cache_dir=tmp_path, upper="cogito_app_upper_predictor", times=times
+                cache_dir=tmp_path,
+                upper="cogito_app_upper_predictor",
+                times=times,
+                return_traceback=str(return_traceback).lower(),
             )
         )
         return str(config_path)
@@ -444,7 +453,9 @@ def test_health_check_is_503_until_every_predictor_is_set_up(
         context = app.router.lifespan_context(app)
         startup = asyncio.create_task(context.__aenter__())
         # Until upper is up: times blocks in setup() for as long as the test wants.
+        deadline = time.monotonic() + 60
         while not application.supervisor["upper"].is_available():
+            assert time.monotonic() < deadline, "upper did not start"
             await asyncio.sleep(0.02)
         during = await get(app, "/health-check")
         file_during = readiness_file.exists()
@@ -569,3 +580,25 @@ def test_worker_route_runs_its_threads_at_once(two_predictors):
 
     assert rejected_status == 429
     assert [status for status, _ in served] == [200, 200]
+
+
+@pytest.mark.parametrize("return_traceback", [False, True])
+def test_a_predictor_error_in_a_worker_is_answered_as_in_process(
+    two_predictors, return_traceback
+):
+    application = Application(two_predictors(return_traceback=return_traceback))
+
+    async def predict(inputs, timeout=None):
+        raise WorkerPredictionError(
+            "upper", "division by zero", "Traceback (in the worker)"
+        )
+
+    application.supervisor["upper"].predict = predict
+
+    status, body = asyncio.run(post(application.app, "/v1/upper", {"text": "a"}))
+
+    assert status == 500
+    expected = {"message": "division by zero"}
+    if return_traceback:
+        expected["traceback"] = "Traceback (in the worker)"
+    assert json.loads(body) == expected

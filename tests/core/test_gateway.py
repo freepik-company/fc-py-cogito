@@ -25,13 +25,14 @@ def inventory(*memories_gb):
     )
 
 
-def config(*predictors):
+def config(*predictors, **server):
     return SimpleNamespace(
         cogito=CogitoConfig(
             server={
                 "name": "Multi",
                 "description": "Several predictors",
                 "fastapi": {"host": "0.0.0.0", "port": 8000},
+                **server,
             },
             predictors=[
                 {"name": name, "class": f"predict_{name}:Predictor", **fields}
@@ -54,6 +55,15 @@ def test_one_spec_per_predictor_in_declaration_order():
     assert specs[0].class_path == "predict_b:Predictor"
     assert specs[0].concurrency == 1
     assert specs[1].concurrency == 3
+
+
+def test_a_predictor_without_threads_takes_server_threads():
+    specs = build_worker_specs(
+        config(("own", {"threads": 2}), ("server", {}), threads=5),
+        inventory=inventory(),
+    )
+
+    assert [spec.concurrency for spec in specs] == [2, 5]
 
 
 def test_fractions_share_a_device_and_whole_gpus_take_their_own():

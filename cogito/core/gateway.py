@@ -21,6 +21,16 @@ from cogito.scheduler import allocate
 _logger = logging.getLogger(__name__)
 
 
+def predictor_threads(config: ConfigFile, predictor) -> int:
+    """
+    How many requests a predictor runs at once: its own threads, else
+    server.threads, as in process.
+    """
+    if "threads" in predictor.model_fields_set:
+        return predictor.get_threads
+    return config.cogito.server.threads or 1
+
+
 def build_worker_specs(
     config: ConfigFile, inventory: Optional[GPUInventory] = None
 ) -> List[WorkerSpec]:
@@ -76,7 +86,7 @@ def build_worker_specs(
                 name=predictor.name,
                 class_path=predictor.get_class,
                 cuda_visible_devices=cuda_visible_devices,
-                concurrency=predictor.get_threads,
+                concurrency=predictor_threads(config, predictor),
                 gpu_memory_limit=gpu_memory_limit,
                 gpu_compute=(
                     resources.gpu_compute / 100
