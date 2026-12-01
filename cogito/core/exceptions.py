@@ -24,11 +24,14 @@ class ModelDownloadError(Exception):
 
 
 class WorkerModeRequiredError(ValueError):
-    def __init__(self, predictor: str):
+    def __init__(self, predictor: Optional[str] = None):
+        subject = (
+            "This configuration" if predictor is None else f"Predictor '{predictor}'"
+        )
         super().__init__(
-            f"Predictor '{predictor}' needs worker mode (GPU resources declared): "
-            f"serve it with cogito run, since predictions outside the server only "
-            f"run a predictor without GPU resources"
+            f"{subject} needs worker mode (GPU resources declared): serve it with "
+            f"cogito run, since predictions outside the server only run a "
+            f"predictor without GPU resources"
         )
 
 

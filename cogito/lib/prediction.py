@@ -1,6 +1,7 @@
 from typing import Optional
 
 from cogito.core.config.file import build_config_file
+from cogito.core.config.v2 import CogitoConfig as CogitoConfigV2
 from cogito.core.utils import (
     create_request_model,
     get_predictor_handler_return_type,
@@ -19,7 +20,7 @@ def _select_predictor(cogito, name: Optional[str]) -> str:
     """Return the class path of the predictor to run in this process."""
 
     # v0 and v1 declare a single, unnamed predictor without GPU resources.
-    if not hasattr(cogito, "get_predictors"):
+    if not isinstance(cogito, CogitoConfigV2):
         if name is not None:
             raise PredictorSelectionError(
                 f"Cannot select predictor '{name}': only a config_version 2 "

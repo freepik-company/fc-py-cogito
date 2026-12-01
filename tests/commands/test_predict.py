@@ -144,8 +144,13 @@ class TestPredictCommandWithSeveralPredictors:
             )
         config = tmp_path / "cogito.yaml"
         config.write_text(TWO_PREDICTORS_CONFIG)
-        # build_config_file puts the config's directory on sys.path; undo it
+        # build_config_file puts the config's directory on sys.path; undo it,
+        # and import the toy modules afresh from this test's files
         monkeypatch.setattr(sys, "path", list(sys.path))
+        for method in ("upper", "lower"):
+            monkeypatch.delitem(
+                sys.modules, f"cogito_predict_cli_{method}", raising=False
+            )
         return str(config)
 
     @pytest.mark.parametrize("name, expected", [("upper", "HELLO"), ("lower", "hello")])

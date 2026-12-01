@@ -22,8 +22,6 @@ class MockPredictor:
 @pytest.fixture
 def mock_config_file():
     config_mock = MagicMock()
-    # A v1 config: a single, unnamed predictor
-    config_mock.cogito = MagicMock(spec=["get_predictor"])
     config_mock.cogito.get_predictor = "test_predictor"
     return config_mock
 
@@ -243,3 +241,14 @@ def test_predict_runs_a_predictor_without_gpu_next_to_gpu_ones(
     Predict("/path/to/cogito.yaml", predictor="clip")
 
     mock_instance_class.assert_called_once_with("predict_clip:Predictor")
+
+
+@pytest.mark.parametrize(
+    "predictor, start",
+    [(None, "This configuration needs worker mode"), ("sdxl", "Predictor 'sdxl'")],
+)
+def test_worker_mode_required_error_names_the_predictor_when_given(predictor, start):
+    assert str(WorkerModeRequiredError(predictor)).startswith(start)
+    assert str(WorkerModeRequiredError()).startswith(
+        "This configuration needs worker mode"
+    )
