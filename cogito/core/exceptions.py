@@ -24,12 +24,16 @@ class ModelDownloadError(Exception):
 
 
 class WorkerModeRequiredError(ValueError):
-    def __init__(self):
+    def __init__(self, predictor: str):
         super().__init__(
-            "This configuration needs worker mode (more than one predictor, or "
-            "GPU resources declared): serve it with cogito run, since predictions "
-            "outside the server only run a single predictor without GPU resources"
+            f"Predictor '{predictor}' needs worker mode (GPU resources declared): "
+            f"serve it with cogito run, since predictions outside the server only "
+            f"run a predictor without GPU resources"
         )
+
+
+class PredictorSelectionError(ValueError):
+    """The predictor to run cannot be chosen from the configuration."""
 
 
 class NoThreadsAvailableError(Exception):
