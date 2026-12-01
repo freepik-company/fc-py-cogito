@@ -2,7 +2,7 @@ import hashlib
 import os
 from typing import List
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
 from cogito import BasePredictor
 
@@ -22,12 +22,10 @@ class Predictor(BasePredictor):
         # e.g. self.model = SentenceTransformer("all-MiniLM-L6-v2", device="cuda")
         pass
 
-    def predict(
-        self, text: str, dimensions: int = Field(8, ge=1, le=32)
-    ) -> EmbedResponse:
+    def predict(self, text: str) -> EmbedResponse:
         digest = hashlib.sha256(text.encode()).digest()
         return EmbedResponse(
-            embedding=[byte / 255 for byte in digest[:dimensions]],
+            embedding=[byte / 255 for byte in digest[:8]],
             cuda_visible_devices=os.environ.get("CUDA_VISIBLE_DEVICES", ""),
             mps_active_thread_percentage=os.environ.get(
                 "CUDA_MPS_ACTIVE_THREAD_PERCENTAGE", ""

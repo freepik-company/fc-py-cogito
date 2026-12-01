@@ -157,7 +157,8 @@ def test_requests_that_do_not_fit_raise_an_allocation_error():
 def test_the_multi_model_example_shares_one_gpu():
     example = ConfigFile.load_from_file(str(MULTI_MODEL_EXAMPLE))
 
-    specs = specs_by_name(build_worker_specs(example, inventory=inventory(24)))
+    # Two free GPUs: pack still puts both halves on the first one.
+    specs = specs_by_name(build_worker_specs(example, inventory=inventory(24, 24)))
 
     assert set(specs) == {"classifier", "embedder"}
     for spec in specs.values():

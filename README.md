@@ -536,7 +536,7 @@ cd examples/multi-model
 cogito-cli run
 ```
 
-On a host without an NVIDIA GPU the application stops with the allocation error above; set `gpus: 0` on both predictors to try the example there.
+On a host without an NVIDIA GPU the application stops with the allocation error above; set `gpus: 0` on both predictors to try the example there. With no GPU to cap, `gpu_memory` is ignored with a warning (`No GPU to cap: gpu_memory is ignored`) and `gpu_compute` is not applied, so both predictors run on the CPU.
 
 ```bash
 curl -s localhost:8000/health-check
@@ -547,7 +547,7 @@ curl -s -X POST localhost:8000/v1/classify \
 # {..., "result": {"label": "positive", "score": 0.4, "cuda_visible_devices": "0", "mps_active_thread_percentage": "50"}}
 
 curl -s -X POST localhost:8000/v1/embed \
-  -H 'Content-Type: application/json' -d '{"text": "hello", "dimensions": 4}'
+  -H 'Content-Type: application/json' -d '{"text": "hello"}'
 # {..., "result": {"embedding": [...], "cuda_visible_devices": "0", "mps_active_thread_percentage": "50"}}
 ```
 
