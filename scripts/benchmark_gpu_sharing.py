@@ -29,9 +29,9 @@ Scenarios, on a single GPU (--device):
 
 The scenarios run --repeats times, interleaved, and the report takes the medians.
 GPU memory is sampled with nvidia-smi during the load and reported as the maximum
-observed. Under MPS nvidia-smi does not list the workers' PIDs, so their memory is
-N/A there; the device-wide maximum and each worker's own PyTorch peak (reserved
-memory) are reported in both modes. Without MPS gpu_compute is not enforced.
+observed. Under MPS some drivers do not list the workers' PIDs in nvidia-smi, and
+their memory is then N/A; the device-wide maximum and each worker's own PyTorch
+peak (reserved memory) are reported in both modes. Without MPS gpu_compute is not enforced.
 
 It prints a JSON report and exits 1 if a request fails outside the induced OOM, a
 worker restarts, or an overshoot check fails.
