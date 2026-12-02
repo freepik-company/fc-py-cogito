@@ -297,17 +297,34 @@ def overrides_predict_batch(predictor: BasePredictor) -> bool:
 async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List[Any]:
     """Predict a batch with predict_batch, or by looping over predict.
 
-    A predict_batch override, def or async def, gets the whole list in one call.
+    A predict_batch override, def or async def, gets the whole list in one call
+    and must return a list with one result per input.
     Without one, predict is called once per input, in order, with the input's
-    fields as keyword arguments, as the single-item handler does; each input is
-    a pydantic model of predict's parameters or a mapping of them. A def
-    predict or override runs in a worker thread, so it does not block the
-    event loop; whatever it returns that is awaitable is awaited.
+    fields as keyword arguments, as the single-item handler does. Each input is
+    a pydantic model of predict's parameters or a mapping of them; a mapping is
+    validated with predict's request model first, so it gets the same
+    validation, coercion and defaults as a single-item request. A def predict
+    or override runs in a worker thread, so it does not block the event loop;
+    whatever it returns that is awaitable is awaited.
     """
+    inputs = list(inputs)
     if overrides_predict_batch(predictor):
-        return await _call(predictor.predict_batch, list(inputs))
+        results = await _call(predictor.predict_batch, inputs)
+        if not isinstance(results, list) or len(results) != len(inputs):
+            raise ValueError(
+                f"{type(predictor).__name__}.predict_batch must return a list "
+                f"with one result per input: got {_describe(results)} for "
+                f"{len(inputs)} inputs"
+            )
+        return results
 
-    return [await _call(predictor.predict, **_predict_kwargs(item)) for item in inputs]
+    _, request_model = create_request_model(
+        f"predict:{type(predictor).__name__}", predictor.predict
+    )
+    return [
+        await _call(predictor.predict, **_predict_kwargs(item, request_model))
+        for item in inputs
+    ]
 
 
 async def _call(function: Callable, *args: Any, **kwargs: Any) -> Any:
@@ -320,12 +337,19 @@ async def _call(function: Callable, *args: Any, **kwargs: Any) -> Any:
     return result
 
 
-def _predict_kwargs(item: Any) -> Dict[str, Any]:
-    if hasattr(item, "model_dump"):
+def _describe(results: Any) -> str:
+    if isinstance(results, list):
+        return f"{len(results)} results"
+    return type(results).__name__
+
+
+def _predict_kwargs(item: Any, request_model: Any) -> Dict[str, Any]:
+    if not hasattr(item, "model_dump") and not hasattr(item, "dict"):
+        item = request_model(**item)
+    try:
         return item.model_dump()
-    if hasattr(item, "dict"):
+    except AttributeError:
         return item.dict()
-    return dict(item)
 
 
 def _create_request_model(descriptor, original_handler, suffix, keep_constraints=False):

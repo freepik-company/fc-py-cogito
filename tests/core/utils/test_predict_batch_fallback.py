@@ -3,7 +3,7 @@ import threading
 import unittest
 from typing import List
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field, ValidationError
 
 from cogito import BasePredictor
 from cogito.core.utils import (
@@ -97,6 +97,22 @@ class AwaitableReturningBatch(SyncBatch):
         return predict_batch()
 
 
+class DefaultedPredict(SyncPredict):
+    def predict(self, text: str = Field("default"), times: int = 1) -> Result:
+        self.predict_calls.append((text, times))
+        return Result(length=len(text) * times)
+
+
+class ShortBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        return [Result(length=0)]
+
+
+class TupleBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]):
+        return tuple(Result(length=0) for _ in inputs)
+
+
 def run_on_loop(predictor, inputs):
     async def main():
         return threading.get_ident(), await run_predict_batch(predictor, inputs)
@@ -171,6 +187,32 @@ class TestPredictBatchOverride(unittest.TestCase):
                 self.assertEqual(results, [Result(length=10), Result(length=30)])
                 self.assertEqual(predictor.batch_calls, [inputs])
                 self.assertEqual(predictor.predict_calls, [])
+
+
+class TestMappingInputsAreValidated(unittest.TestCase):
+    def test_field_defaults_and_coercion_apply_to_mappings(self):
+        predictor = DefaultedPredict()
+
+        results = run(predictor, [{}, {"text": "ab", "times": "3"}])
+
+        self.assertEqual(results, [Result(length=7), Result(length=6)])
+        self.assertEqual(predictor.predict_calls, [("default", 1), ("ab", 3)])
+
+    def test_missing_required_field_raises_a_validation_error(self):
+        predictor = SyncPredict()
+
+        with self.assertRaises(ValidationError):
+            run(predictor, [{"text": "a"}, {}])
+        self.assertEqual(predictor.predict_calls, ["a"])
+
+
+class TestOverrideResultLength(unittest.TestCase):
+    def test_wrong_length_or_non_list_result_raises(self):
+        cases = [(ShortBatch, "got 1 results for 2 inputs"), (TupleBatch, "got tuple")]
+        for predictor_class, message in cases:
+            with self.subTest(predictor=predictor_class.__name__):
+                with self.assertRaisesRegex(ValueError, message):
+                    run(predictor_class(), [Item(text="a"), Item(text="b")])
 
 
 class TestSyncCodeAndAwaitables(unittest.TestCase):
