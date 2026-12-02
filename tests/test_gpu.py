@@ -1131,3 +1131,37 @@ def test_gpu_usage_never_returns_a_sample_twice(monkeypatch, clock):
     assert nvml.since == [(0, 99_000_000), (0, 100_500_000)]
     # The cursor never goes back to the later, earlier clock reading.
     assert read_at == {0: 100_500_000}
+
+
+def test_gpu_usage_recovers_after_the_clock_steps_back(monkeypatch, clock):
+    # The cursor came from a clock an hour ahead (e.g. before an NTP step back).
+    nvml = CursorNvml(THREE_GPUS, samples={0: [(7, 99_500_000, 40)]})
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    clock.extend([100.0])
+    read_at = {0: 3_700_000_000}
+
+    usage = gpu_usage([0], read_at)[0].process_utilization
+
+    assert usage == {7: 40}
+    # Read as a first read, and the cursor is back with the clock.
+    assert nvml.since == [(0, 99_000_000)]
+    assert read_at == {0: 100_000_000}
+
+
+def test_gpu_usage_does_not_let_a_future_sample_hide_the_next_ones(monkeypatch, clock):
+    # NVML returns a sample stamped an hour ahead of the clock.
+    nvml = CursorNvml(THREE_GPUS, samples={0: [(7, 3_700_000_000, 40)]})
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    clock.extend([100.0, 106.0])
+    read_at = {}
+
+    gpu_usage([0], read_at)
+    # The cursor runs at most the margin past the clock, not an hour ahead.
+    assert read_at == {0: 105_000_000}
+    nvml.samples[0] = [(7, 105_500_000, 60)]
+    usage = gpu_usage([0], read_at)[0].process_utilization
+
+    # A sample taken once the clock passed the margin is exported.
+    assert nvml.since[-1] == (0, 105_000_000)
+    assert usage == {7: 60}
+    assert read_at == {0: 106_000_000}

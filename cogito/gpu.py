@@ -561,6 +561,11 @@ def _compute_processes(
 
 # How far back the first read of a GPU's process utilisation looks.
 _FIRST_PROCESS_UTILIZATION_WINDOW_US = 1_000_000
+# How far past the clock the utilisation cursor may run. A sample taken while the
+# NVML call ran is a little after the time read before it; a cursor further ahead
+# comes from a wall clock stepped back (NTP) or a bogus timestamp, and would hide
+# every new sample until the clock caught up with it.
+_CLOCK_SKEW_MARGIN_US = 5_000_000
 
 
 def _process_utilization(
@@ -569,7 +574,14 @@ def _process_utilization(
     if read_at is None:
         read_at = {}
     now = int(time.time() * 1_000_000)
-    since = read_at.get(index, now - _FIRST_PROCESS_UTILIZATION_WINDOW_US)
+    ahead_limit = now + _CLOCK_SKEW_MARGIN_US
+    previous = read_at.get(index)
+    if previous is not None and previous > ahead_limit:
+        # The clock went back: start over as on a first read.
+        previous = None
+    since = (
+        previous if previous is not None else now - _FIRST_PROCESS_UTILIZATION_WINDOW_US
+    )
     try:
         samples = pynvml.nvmlDeviceGetProcessUtilization(handle, since)
     except Exception as error:
@@ -583,13 +595,14 @@ def _process_utilization(
     newest = now
     for sample in samples:
         pid, at, sm = int(sample.pid), int(sample.timeStamp), int(sample.smUtil)
-        newest = max(newest, at)
+        newest = max(newest, min(at, ahead_limit))
         if pid not in latest or at >= latest[pid][0]:
             latest[pid] = (at, sm if 0 <= sm <= 100 else None)
     # Only once NVML answered: a failed read leaves its samples to the next one.
     # Past every sample returned, even one taken while the call ran (after now),
-    # so the next read never returns it again; never back.
-    read_at[index] = max(newest, read_at.get(index, newest))
+    # so the next read never returns it again; never back, and never further than
+    # the margin past the clock.
+    read_at[index] = newest if previous is None else max(newest, previous)
     return {pid: sm for pid, (_at, sm) in latest.items()}
 
 
