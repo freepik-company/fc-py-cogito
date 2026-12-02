@@ -32,9 +32,11 @@ cuda_context_faulted() confirms that the context really is broken, and
 GPUFaultWatcher reports the critical Xid errors NVML sees on each GPU.
 
 gpu_inventory() lists the GPUs this process may use (index, UUID, name, total
-memory) through NVML, with the pynvml module of the optional cogito[gpu] extra
-(nvidia-ml-py). Without it, or without an NVIDIA driver, the inventory is empty:
-the host is CPU-only.
+memory, MIG mode) through NVML, with the pynvml module of the optional cogito[gpu]
+extra (nvidia-ml-py), and the MIG instances of the GPUs in MIG mode (UUID,
+profile, memory, slices). Instances are created by the operator: cogito only
+reads them, it never reconfigures a GPU. Without pynvml, or without an NVIDIA
+driver, the inventory is empty: the host is CPU-only.
 
 gpu_usage() reads the current memory, utilisation and compute processes of the
 GPUs given, and the utilisation of each process, through NVML too, and is empty
@@ -338,16 +340,56 @@ class GPUDevice:
     uuid: str
     name: str
     total_memory: int
+    # In MIG mode the GPU is only usable through its MIG instances: CUDA cannot
+    # run on it as a whole device.
+    mig_mode: bool = False
+
+
+@dataclass(frozen=True)
+class MIGDevice:
+    """
+    A MIG instance (a compute instance of a GPU instance) as NVML reports it.
+
+    uuid is the one NVML gives it, "MIG-..." on current drivers, which is what a
+    worker's CUDA_VISIBLE_DEVICES takes to run on it alone. profile is the MIG
+    profile, e.g. "1g.5gb", read from the end of its NVML name. total_memory and
+    parent_total_memory are in bytes; gpu_slices and compute_slices are the
+    slices of its GPU instance and of its compute instance.
+    """
+
+    parent_index: int
+    parent_uuid: str
+    uuid: str
+    name: str
+    profile: str
+    total_memory: int
+    parent_total_memory: int
+    gpu_slices: int
+    compute_slices: int
+    gpu_instance_id: int
+    compute_instance_id: int
+
+    @property
+    def size(self) -> float:
+        """
+        Its share of the GPU: its memory over the memory of the whole GPU, e.g.
+        about 0.5 for a 3g.20gb of an A100-40GB. This is what a predictor's
+        resources.gpus is compared with to place it on the instance.
+        """
+        if self.parent_total_memory <= 0:
+            return 0.0
+        return self.total_memory / self.parent_total_memory
 
 
 @dataclass(frozen=True)
 class GPUInventory:
     """
-    The GPUs a process may use, in CUDA_VISIBLE_DEVICES order; empty on a CPU-only
-    host.
+    The GPUs a process may use, in CUDA_VISIBLE_DEVICES order, and the MIG
+    instances it may use, by GPU and instance index; empty on a CPU-only host.
     """
 
     devices: Tuple[GPUDevice, ...] = ()
+    mig_devices: Tuple[MIGDevice, ...] = ()
 
 
 # An index in CUDA_VISIBLE_DEVICES: str.isdigit() would also accept other
@@ -363,17 +405,24 @@ def _text(value) -> str:
 
 
 def _select_visible(
-    devices: List[GPUDevice], cuda_visible_devices: Optional[str]
-) -> Tuple[GPUDevice, ...]:
+    devices: List[GPUDevice],
+    mig_devices: List[MIGDevice],
+    cuda_visible_devices: Optional[str],
+) -> Tuple[Tuple[GPUDevice, ...], Tuple[MIGDevice, ...]]:
     """
-    The devices named by cuda_visible_devices, in its order.
+    The devices and MIG instances named by cuda_visible_devices, in its order.
 
-    None means every device and "" none. As CUDA does, the list is read up to its
-    first invalid entry: an empty one, a negative index, an index or UUID prefix
-    that names no device. An entry naming more than one device (an ambiguous UUID
-    prefix) or a device already listed also ends it: CUDA does not document these,
-    so the inventory never counts a device twice nor guesses which one is meant.
-    MIG instances (MIG-...) are not listed, so a MIG entry ends the list too.
+    None means every device and every MIG instance, and "" none. A GPU in MIG mode
+    brings its MIG instances along. A MIG instance is named by its UUID
+    ("MIG-..."), as on a Kubernetes node that hands a container one instance: it
+    is listed with its GPU, which is listed once however many of its instances
+    are named, and whose other instances stay out.
+    As CUDA does, the list is read up to its first invalid entry: an empty one, a
+    negative index, an index or UUID prefix that names no device. An entry naming
+    more than one device (an ambiguous UUID prefix) or a device already listed
+    also ends it: CUDA does not document these, so the inventory never counts a
+    device twice nor guesses which one is meant. A MIG entry must be the whole
+    UUID of a MIG instance NVML lists, or it ends the list too.
     Only ASCII digits make an index. Integer entries are NVML indices, which are
     CUDA ordinals only under CUDA_DEVICE_ORDER=PCI_BUS_ID: a warning is logged
     when this process runs with another order.
@@ -381,13 +430,28 @@ def _select_visible(
     logged as a warning with the entries it drops.
     """
     if cuda_visible_devices is None:
-        return tuple(devices)
+        return tuple(devices), tuple(mig_devices)
     visible: List[GPUDevice] = []
+    named: List[MIGDevice] = []
+    whole: List[GPUDevice] = []
     entries = [entry.strip() for entry in cuda_visible_devices.split(",")]
     for position, entry in enumerate(entries):
         if not entry or entry.startswith("-"):
             break
-        if _ASCII_INDEX.fullmatch(entry):
+        if entry.startswith("MIG-"):
+            instances = [mig for mig in mig_devices if mig.uuid == entry]
+            if len(instances) == 1 and instances[0] not in named:
+                named.append(instances[0])
+                parent = [
+                    device
+                    for device in devices
+                    if device.index == instances[0].parent_index
+                ]
+                if parent and parent[0] not in visible:
+                    visible.append(parent[0])
+                continue
+            matches: List[GPUDevice] = []
+        elif _ASCII_INDEX.fullmatch(entry):
             if os.environ.get("CUDA_DEVICE_ORDER") != "PCI_BUS_ID":
                 _logger.warning(
                     "CUDA_VISIBLE_DEVICES entry %r is read as an NVML (PCI bus) "
@@ -398,17 +462,24 @@ def _select_visible(
             matches = [device for device in devices if device.index == int(entry)]
         else:
             matches = [device for device in devices if device.uuid.startswith(entry)]
-        if len(matches) != 1 or matches[0] in visible:
+        if len(matches) != 1 or matches[0] in whole:
             _logger.warning(
-                "CUDA_VISIBLE_DEVICES entry %r names no single new GPU (unknown, "
-                "ambiguous, repeated or a MIG instance): it and the entries after "
-                "it are left out of the GPU inventory: %s",
+                "CUDA_VISIBLE_DEVICES entry %r names no single new GPU or MIG "
+                "instance (unknown, ambiguous or repeated): it and the entries "
+                "after it are left out of the GPU inventory: %s",
                 entry,
                 ",".join(entries[position:]),
             )
             break
-        visible.append(matches[0])
-    return tuple(visible)
+        whole.append(matches[0])
+        if matches[0] not in visible:
+            visible.append(matches[0])
+    instances = [
+        mig
+        for mig in mig_devices
+        if mig in named or any(device.index == mig.parent_index for device in whole)
+    ]
+    return tuple(visible), tuple(instances)
 
 
 def gpu_inventory(cuda_visible_devices: Optional[str] = None) -> GPUInventory:
@@ -424,8 +495,9 @@ def gpu_inventory(cuda_visible_devices: Optional[str] = None) -> GPUInventory:
     """
     if cuda_visible_devices is None:
         cuda_visible_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
-    devices = _nvml_devices()
-    return GPUInventory(devices=_select_visible(devices, cuda_visible_devices))
+    devices, mig_devices = _nvml_inventory()
+    visible, instances = _select_visible(devices, mig_devices, cuda_visible_devices)
+    return GPUInventory(devices=visible, mig_devices=instances)
 
 
 def gpu_uuids() -> Dict[int, str]:
@@ -433,7 +505,7 @@ def gpu_uuids() -> Dict[int, str]:
     The UUID of every GPU on the host, by NVML index; empty without NVML, as on a
     CPU-only host. CUDA_VISIBLE_DEVICES does not filter it. It never raises.
     """
-    return {device.index: device.uuid for device in _nvml_devices()}
+    return {device.index: device.uuid for device in _nvml_inventory()[0]}
 
 
 @dataclass(frozen=True)
@@ -631,26 +703,28 @@ def host_pid_namespace() -> bool:
         return False
 
 
-def _nvml_devices() -> List[GPUDevice]:
+def _nvml_inventory() -> Tuple[List[GPUDevice], List[MIGDevice]]:
     """
-    Every GPU NVML reads, in NVML index order; empty without NVML. It never raises.
+    Every GPU NVML reads, in NVML index order, and the MIG instances of the ones
+    in MIG mode; empty without NVML. It never raises.
     """
     try:
         import pynvml
     except ImportError:
         _logger.debug("pynvml is not installed: no GPU inventory")
-        return []
+        return [], []
     except Exception:
         _logger.warning("Unable to import pynvml", exc_info=True)
-        return []
+        return [], []
 
     try:
         pynvml.nvmlInit()
     except Exception as error:
         _logger.info("NVML is not available, no GPU inventory: %s", error)
-        return []
+        return [], []
     try:
         devices = []
+        mig_devices = []
         for index in range(pynvml.nvmlDeviceGetCount()):
             # A GPU this process may not use, or that fell off the bus, fails on
             # its own: the others are still listed, with their NVML index.
@@ -661,6 +735,7 @@ def _nvml_devices() -> List[GPUDevice]:
                     uuid=_text(pynvml.nvmlDeviceGetUUID(handle)),
                     name=_text(pynvml.nvmlDeviceGetName(handle)),
                     total_memory=int(pynvml.nvmlDeviceGetMemoryInfo(handle).total),
+                    mig_mode=_mig_enabled(pynvml, handle),
                 )
             except Exception as error:
                 _logger.warning(
@@ -670,15 +745,94 @@ def _nvml_devices() -> List[GPUDevice]:
                 )
                 continue
             devices.append(device)
+            if device.mig_mode:
+                mig_devices.extend(_nvml_mig_devices(pynvml, handle, device))
     except Exception:
         _logger.warning("Unable to read the GPU inventory from NVML", exc_info=True)
-        return []
+        return [], []
     finally:
         try:
             pynvml.nvmlShutdown()
         except Exception:
             _logger.debug("nvmlShutdown failed", exc_info=True)
-    return devices
+    return devices, mig_devices
+
+
+def _mig_enabled(pynvml, handle) -> bool:
+    # A GPU without MIG support answers NVML_ERROR_NOT_SUPPORTED: not in MIG mode.
+    try:
+        current, _pending = pynvml.nvmlDeviceGetMigMode(handle)
+    except Exception:
+        return False
+    return current == getattr(pynvml, "NVML_DEVICE_MIG_ENABLE", 1)
+
+
+def _mig_profile(name: str) -> str:
+    # NVML names a MIG instance after its GPU and profile, e.g.
+    # "NVIDIA A100-SXM4-40GB MIG 1g.5gb".
+    _gpu, separator, profile = name.rpartition(" MIG ")
+    return profile.strip() if separator else name
+
+
+def _nvml_mig_devices(pynvml, handle, device: GPUDevice) -> List[MIGDevice]:
+    """
+    The MIG instances of a GPU in MIG mode, by instance index. An index without
+    an instance (NVML_ERROR_NOT_FOUND) is skipped; an instance NVML cannot read
+    is left out and logged.
+    """
+    try:
+        count = int(pynvml.nvmlDeviceGetMaxMigDeviceCount(handle))
+    except Exception as error:
+        _logger.warning(
+            "Leaving the MIG instances of GPU %d out of the inventory: NVML "
+            "cannot count them: %s",
+            device.index,
+            error,
+        )
+        return []
+    not_found = getattr(pynvml, "NVML_ERROR_NOT_FOUND", None)
+    instances = []
+    for position in range(count):
+        try:
+            mig = pynvml.nvmlDeviceGetMigDeviceHandleByIndex(handle, position)
+        except Exception as error:
+            if not_found is not None and getattr(error, "value", None) == not_found:
+                continue
+            _logger.warning(
+                "Leaving MIG instance %d of GPU %d out of the inventory: NVML "
+                "cannot read it: %s",
+                position,
+                device.index,
+                error,
+            )
+            continue
+        try:
+            name = _text(pynvml.nvmlDeviceGetName(mig))
+            attributes = pynvml.nvmlDeviceGetAttributes(mig)
+            instances.append(
+                MIGDevice(
+                    parent_index=device.index,
+                    parent_uuid=device.uuid,
+                    uuid=_text(pynvml.nvmlDeviceGetUUID(mig)),
+                    name=name,
+                    profile=_mig_profile(name),
+                    total_memory=int(pynvml.nvmlDeviceGetMemoryInfo(mig).total),
+                    parent_total_memory=device.total_memory,
+                    gpu_slices=int(attributes.gpuInstanceSliceCount),
+                    compute_slices=int(attributes.computeInstanceSliceCount),
+                    gpu_instance_id=int(pynvml.nvmlDeviceGetGpuInstanceId(mig)),
+                    compute_instance_id=int(pynvml.nvmlDeviceGetComputeInstanceId(mig)),
+                )
+            )
+        except Exception as error:
+            _logger.warning(
+                "Leaving MIG instance %d of GPU %d out of the inventory: NVML "
+                "cannot read it: %s",
+                position,
+                device.index,
+                error,
+            )
+    return instances
 
 
 # How long GPUFaultWatcher waits for an NVML event before checking it was stopped.

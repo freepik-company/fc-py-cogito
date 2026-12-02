@@ -10,7 +10,7 @@ from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2 import CogitoConfig
 from cogito.core.exceptions import AllocationError
 from cogito.core.gateway import build_worker_specs, forward_to_worker
-from cogito.gpu import GPUDevice, GPUInventory
+from cogito.gpu import GPUDevice, GPUInventory, MIGDevice
 
 GB = 1024**3
 MULTI_MODEL_EXAMPLE = (
@@ -152,6 +152,101 @@ def test_requests_that_do_not_fit_raise_an_allocation_error():
         build_worker_specs(
             config(("sdxl", {"resources": {"gpus": 1}})), inventory=inventory()
         )
+
+
+A100 = GPUDevice(0, "GPU-a100", "NVIDIA A100-SXM4-40GB", 40 * GB, mig_mode=True)
+L4 = GPUDevice(1, "GPU-l4", "NVIDIA L4", 24 * GB)
+
+
+def mig(uuid, profile, memory_gb, gpu_slices, gpu_instance_id):
+    return MIGDevice(
+        parent_index=0,
+        parent_uuid=A100.uuid,
+        uuid=uuid,
+        name=f"{A100.name} MIG {profile}",
+        profile=profile,
+        total_memory=memory_gb * GB,
+        parent_total_memory=A100.total_memory,
+        gpu_slices=gpu_slices,
+        compute_slices=gpu_slices,
+        gpu_instance_id=gpu_instance_id,
+        compute_instance_id=0,
+    )
+
+
+MIG_INVENTORY = GPUInventory(
+    devices=(A100,),
+    mig_devices=(mig("MIG-3g", "3g.20gb", 20, 3, 2), mig("MIG-1g", "1g.5gb", 5, 1, 9)),
+)
+
+
+def test_a_mig_predictor_is_pinned_to_its_instance_without_mps():
+    specs = specs_by_name(
+        build_worker_specs(
+            config(
+                ("small", {"resources": {"gpus": 0.1, "isolation": "mig"}}),
+                (
+                    "large",
+                    {"resources": {"gpus": 0.5, "gpu_memory": 0.5, "isolation": "mig"}},
+                ),
+                ("cpu", {}),
+            ),
+            inventory=MIG_INVENTORY,
+        )
+    )
+
+    assert specs["small"].cuda_visible_devices == "MIG-1g"
+    assert specs["small"].mps is False
+    assert specs["small"].gpu_memory_limit is None
+    assert specs["large"].cuda_visible_devices == "MIG-3g"
+    assert specs["large"].mps is False
+    # gpu_memory is a fraction of the instance's memory, not of the GPU's.
+    assert specs["large"].gpu_memory_limit == 10 * GB
+    # Not placed: it inherits, and MPS is detected as before.
+    assert specs["cpu"].cuda_visible_devices is None
+    assert specs["cpu"].mps is None
+
+
+def test_without_mig_mps_is_still_detected():
+    [spec] = build_worker_specs(
+        config(("sdxl", {"resources": {"gpus": 0.5}})), inventory=inventory(80)
+    )
+
+    assert spec.mps is None
+
+
+def test_a_mig_host_places_a_gpu_request_without_isolation_on_an_instance():
+    [spec] = build_worker_specs(
+        config(("sdxl", {"resources": {"gpus": 0.1}})), inventory=MIG_INVENTORY
+    )
+
+    assert (spec.cuda_visible_devices, spec.mps) == ("MIG-1g", False)
+
+
+def test_a_mig_predictor_that_does_not_fit_raises_an_allocation_error():
+    with pytest.raises(AllocationError, match="no free MIG instance is that large"):
+        build_worker_specs(
+            config(("big", {"resources": {"gpus": 0.9, "isolation": "mig"}})),
+            inventory=MIG_INVENTORY,
+        )
+
+
+@pytest.mark.parametrize("resources", [{"gpu_memory": 0.5}, {"gpu_compute": 50}])
+def test_a_capped_predictor_without_gpus_on_a_mig_host_raises(resources):
+    with pytest.raises(AllocationError, match="every GPU is in MIG mode"):
+        build_worker_specs(
+            config(("capped", {"resources": resources})), inventory=MIG_INVENTORY
+        )
+
+
+def test_a_capped_predictor_without_gpus_on_a_mixed_host_still_inherits():
+    inventory = GPUInventory(devices=(A100, L4), mig_devices=MIG_INVENTORY.mig_devices)
+
+    [spec] = build_worker_specs(
+        config(("capped", {"resources": {"gpu_compute": 50}})), inventory=inventory
+    )
+
+    assert spec.cuda_visible_devices == "0,1"
 
 
 def test_the_multi_model_example_shares_one_gpu():

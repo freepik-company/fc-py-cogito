@@ -14,6 +14,7 @@ import logging
 from typing import Any, Callable, List, Optional
 
 from cogito.core.config.file import ConfigFile
+from cogito.core.exceptions import AllocationError
 from cogito.core.worker import WorkerSpec
 from cogito.gpu import GPUInventory, gpu_inventory
 from cogito.scheduler import allocate
@@ -43,7 +44,14 @@ def build_worker_specs(
     fraction of the device memory, becomes a cap in bytes on the smallest device
     the worker sees, and gpu_compute, a percentage, a share in (0, 1].
 
-    Raises AllocationError when the GPU requests do not fit the inventory.
+    A predictor placed on a MIG instance sees that instance alone, its
+    gpu_memory is a fraction of the instance's memory, and CUDA MPS never serves
+    it (mps False): the instance has its own compute and memory, so a fatal fault
+    restarts its worker alone.
+
+    Raises AllocationError when the GPU requests do not fit the inventory, and
+    when a predictor with gpus 0 caps the GPUs it inherits while every one of them
+    is in MIG mode: their whole memory is not what it could use.
     """
     if inventory is None:
         inventory = gpu_inventory()
@@ -51,13 +59,35 @@ def build_worker_specs(
     placements = allocate(
         {predictor.name: predictor.get_resources.gpus for predictor in predictors},
         inventory,
+        isolation={
+            predictor.name: predictor.get_resources.isolation
+            for predictor in predictors
+        },
+    )
+    mig_host = bool(inventory.devices) and all(
+        device.mig_mode for device in inventory.devices
     )
 
     specs = []
     for predictor in predictors:
         resources = predictor.get_resources
         placement = placements.get(predictor.name)
-        if placement is None:
+        mps = None
+        if (
+            placement is None
+            and mig_host
+            and (resources.gpu_memory is not None or resources.gpu_compute is not None)
+        ):
+            raise AllocationError(
+                f"Unable to cap predictor {predictor.name!r}: it requests no GPU "
+                f"(gpus 0) but sets gpu_memory or gpu_compute, and every GPU is "
+                f"in MIG mode. Give it gpus > 0 to place it on a MIG instance."
+            )
+        if placement is not None and placement.mig is not None:
+            visible = [placement.mig]
+            cuda_visible_devices = placement.cuda_visible_devices
+            mps = False
+        elif placement is None:
             visible = inventory.devices
             cuda_visible_devices = None
             if visible and (
@@ -100,6 +130,7 @@ def build_worker_specs(
                     if resources.gpu_compute is not None
                     else None
                 ),
+                mps=mps,
             )
         )
     return specs

@@ -4,7 +4,7 @@ from fractions import Fraction
 import pytest
 
 from cogito.core.exceptions import AllocationError
-from cogito.gpu import GPUDevice, GPUInventory
+from cogito.gpu import GPUDevice, GPUInventory, MIGDevice
 from cogito.scheduler import PACK, SPREAD, Placement, allocate
 
 GB = 1024**3
@@ -321,3 +321,216 @@ def test_cpu_only(strategy, requests, requested):
     message = str(error.value)
     assert requested in message
     assert "Available: no GPU visible" in message
+
+
+# A fake A100-40GB (GPU 0) split by the operator into MIG instances, with the
+# memory NVML reports for each profile.
+MIB = 1024**2
+A100_40GB = 40 * GB
+A100 = GPUDevice(0, "GPU-mig-0", "NVIDIA A100-SXM4-40GB", A100_40GB, mig_mode=True)
+
+
+def mig(uuid, profile, memory_mib, gpu_slices, gpu_instance_id, parent=A100):
+    return MIGDevice(
+        parent_index=parent.index,
+        parent_uuid=parent.uuid,
+        uuid=uuid,
+        name=f"{parent.name} MIG {profile}",
+        profile=profile,
+        total_memory=memory_mib * MIB,
+        parent_total_memory=parent.total_memory,
+        gpu_slices=gpu_slices,
+        compute_slices=gpu_slices,
+        gpu_instance_id=gpu_instance_id,
+        compute_instance_id=0,
+    )
+
+
+MIG_4G = mig("MIG-4g", "4g.20gb", 19968, 4, 5)
+MIG_3G = mig("MIG-3g", "3g.20gb", 19968, 3, 2)
+MIG_2G = mig("MIG-2g", "2g.10gb", 9856, 2, 3)
+MIG_1G_A = mig("MIG-1g-a", "1g.5gb", 4864, 1, 9)
+MIG_1G_B = mig("MIG-1g-b", "1g.5gb", 4864, 1, 10)
+L4 = GPUDevice(1, "GPU-l4-1", "NVIDIA L4", 24 * GB)
+L4_B = GPUDevice(2, "GPU-l4-2", "NVIDIA L4", 24 * GB)
+
+
+def mig_inventory(*instances, devices=(A100,)):
+    return GPUInventory(devices=tuple(devices), mig_devices=tuple(instances))
+
+
+def mig_uuids(placements):
+    return {
+        name: placement.mig.uuid if placement.mig else None
+        for name, placement in placements.items()
+    }
+
+
+@pytest.mark.parametrize(
+    "requests, expected",
+    [
+        # The smallest instance that fits: a 1g.5gb is about 0.119 of the GPU.
+        ({"a": 0.1}, {"a": "MIG-1g-a"}),
+        ({"a": 0.2}, {"a": "MIG-2g"}),
+        # 3g.20gb and 4g.20gb have the same memory: fewer slices first.
+        ({"a": 0.45}, {"a": "MIG-3g"}),
+        # An instance is never shared: the next one that fits is taken.
+        ({"a": 0.45, "b": 0.45}, {"a": "MIG-3g", "b": "MIG-4g"}),
+        (
+            {"a": 0.1, "b": 0.1, "c": 0.1},
+            {"a": "MIG-1g-a", "b": "MIG-1g-b", "c": "MIG-2g"},
+        ),
+        # Larger requests first, so a small one does not take a large instance.
+        (
+            {"a": 0.1, "b": 0.2, "c": 0.45},
+            {"a": "MIG-1g-a", "b": "MIG-2g", "c": "MIG-3g"},
+        ),
+    ],
+)
+def test_mig_placement(requests, expected):
+    inventory = mig_inventory(MIG_4G, MIG_3G, MIG_2G, MIG_1G_A, MIG_1G_B)
+    isolation = {name: "mig" for name in requests}
+
+    placements = allocate(requests, inventory, isolation=isolation)
+
+    assert mig_uuids(placements) == expected
+    for placement in placements.values():
+        assert placement.devices == (0,)
+        assert placement.cuda_visible_devices == placement.mig.uuid
+
+
+def test_mig_request_equal_to_an_instance_size_fits_it():
+    size = MIG_1G_A.total_memory / A100_40GB
+
+    placements = allocate({"a": size}, mig_inventory(MIG_1G_A), isolation={"a": "mig"})
+
+    assert mig_uuids(placements) == {"a": "MIG-1g-a"}
+
+
+def test_the_size_a_report_shows_always_fits():
+    # 0.11875 is shown rounded down, so asking for what it shows fits.
+    with pytest.raises(AllocationError, match=r"size 0\.1187\)"):
+        allocate({"a": 0.2}, mig_inventory(MIG_1G_A), isolation={"a": "mig"})
+
+    placements = allocate(
+        {"a": 0.1187}, mig_inventory(MIG_1G_A), isolation={"a": "mig"}
+    )
+
+    assert mig_uuids(placements) == {"a": "MIG-1g-a"}
+
+
+def test_mig_placement_is_deterministic_whatever_the_inventory_order():
+    requests = {"a": 0.1, "b": 0.45, "c": 0.1}
+    isolation = dict.fromkeys(requests, "mig")
+    one = allocate(
+        requests, mig_inventory(MIG_1G_B, MIG_4G, MIG_1G_A, MIG_3G), isolation=isolation
+    )
+    other = allocate(
+        requests, mig_inventory(MIG_3G, MIG_1G_A, MIG_4G, MIG_1G_B), isolation=isolation
+    )
+
+    assert (
+        mig_uuids(one)
+        == mig_uuids(other)
+        == {"a": "MIG-1g-a", "b": "MIG-3g", "c": "MIG-1g-b"}
+    )
+
+
+def test_every_request_goes_to_mig_on_a_host_whose_gpus_are_all_in_mig_mode():
+    placements = allocate(
+        {"a": 0.1, "b": 0.45, "cpu": 0}, mig_inventory(MIG_3G, MIG_1G_A)
+    )
+
+    assert mig_uuids(placements) == {"a": "MIG-1g-a", "b": "MIG-3g"}
+
+
+def test_a_host_with_gpus_out_of_mig_mode_places_only_isolation_mig_on_mig():
+    inventory = mig_inventory(MIG_3G, MIG_1G_A, devices=(A100, L4, L4_B))
+
+    placements = allocate(
+        {"shared": 0.5, "whole": 1, "isolated": 0.1},
+        inventory,
+        isolation={"isolated": "mig"},
+    )
+
+    assert mig_uuids(placements) == {
+        "shared": None,
+        "whole": None,
+        "isolated": "MIG-1g-a",
+    }
+    # The GPU in MIG mode never takes a fraction or a whole-device request.
+    assert devices_of(placements) == {"shared": (2,), "whole": (1,), "isolated": (0,)}
+
+
+def test_a_gpu_in_mig_mode_takes_no_fraction():
+    inventory = mig_inventory(MIG_3G, devices=(A100, L4))
+
+    with pytest.raises(AllocationError) as error:
+        allocate({"a": 0.6, "b": 0.6}, inventory)
+
+    assert (
+        "GPU 0 (NVIDIA A100-SXM4-40GB, 40GB): in MIG mode, for MIG instances only"
+        in str(error.value)
+    )
+
+
+def test_mig_fails_clearly_when_no_instance_is_large_enough():
+    with pytest.raises(AllocationError) as error:
+        allocate(
+            {"small": 0.1, "big": 0.6},
+            mig_inventory(MIG_3G, MIG_1G_A),
+            isolation={"small": "mig", "big": "mig"},
+        )
+
+    assert str(error.value) == (
+        "Unable to place predictor 'big' on a MIG instance: it requests 0.6 of a "
+        "GPU and no free MIG instance is that large. MIG instances are created by "
+        "the operator (nvidia-smi mig), cogito does not create them.\n"
+        "Requested: small=0.1, big=0.6\n"
+        "Available: 2 MIG instance(s): MIG-3g (3g.20gb on GPU 0, 19.5GB, size "
+        "0.4875): free; MIG-1g-a (1g.5gb on GPU 0, 4.8GB, size 0.1187): free"
+    )
+
+
+def test_mig_fails_clearly_when_every_instance_is_taken():
+    with pytest.raises(AllocationError) as error:
+        allocate({"a": 0.1, "b": 0.1}, mig_inventory(MIG_1G_A))
+
+    message = str(error.value)
+    assert "Unable to place predictor 'b' on a MIG instance" in message
+    assert "MIG-1g-a (1g.5gb on GPU 0, 4.8GB, size 0.1187): taken by 'a'" in message
+
+
+def test_isolation_mig_without_mig_instances_fails_clearly():
+    with pytest.raises(AllocationError) as error:
+        allocate({"a": 0.5}, inventory(2), isolation={"a": "mig"})
+
+    assert "Available: no MIG instance visible" in str(error.value)
+
+
+def test_a_mig_host_rejects_a_whole_gpu_request():
+    with pytest.raises(AllocationError) as error:
+        allocate({"a": 2}, mig_inventory(MIG_3G))
+
+    assert "every GPU is in MIG mode and a predictor runs on one MIG instance" in str(
+        error.value
+    )
+
+
+@pytest.mark.parametrize("gpus", [0, 2])
+def test_isolation_mig_needs_a_share_of_one_gpu(gpus):
+    with pytest.raises(ValueError, match="isolation mig"):
+        allocate({"a": gpus}, mig_inventory(MIG_3G), isolation={"a": "mig"})
+
+
+def test_unknown_isolation():
+    with pytest.raises(ValueError, match="Unknown isolation 'mps'"):
+        allocate({"a": 0.5}, inventory(1), isolation={"a": "mps"})
+
+
+def test_without_mig_isolation_none_changes_nothing():
+    requests = {"a": 0.5, "b": 1, "c": 0.25}
+
+    assert allocate(requests, inventory(2), isolation={"a": None}) == allocate(
+        requests, inventory(2)
+    )
