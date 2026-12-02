@@ -3,7 +3,9 @@ import importlib.util
 import os
 import signal
 import subprocess
+import threading
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -358,3 +360,66 @@ def test_workers_read_pid_cap_and_compute(script):
 
     assert workers == {"a": {"pid": 10, "cap_mb": 2048, "gpu_compute": 0.5}}
     assert not script._restarted({"pid": 10}, workers["a"])
+
+
+def test_load_counts_a_failure_that_ends_after_the_deadline(script, monkeypatch):
+    def slow_failure(port, method, path, body=None, timeout=300):
+        time.sleep(0.25)
+        return 500, {"detail": "Predictor a ran out of GPU memory"}
+
+    monkeypatch.setattr(script, "_request", slow_failure)
+
+    loaded = script._load(0, ["a"], concurrency=1, duration=0.4)
+
+    # Failures end at 0.25 and 0.50 s: the second, after the deadline, counts too.
+    assert loaded["a"]["errors"] == 2
+    assert loaded["a"]["oom"] == 2
+
+
+def test_load_joins_its_clients_when_on_response_raises(script, monkeypatch):
+    def request(port, method, path, body=None, timeout=300):
+        time.sleep(0.05)
+        return 200, {"result": {"peak_reserved_mb": 1}}
+
+    monkeypatch.setattr(script, "_request", request)
+
+    def on_response():
+        raise TypeError("boom")
+
+    start = time.monotonic()
+    with pytest.raises(TypeError):
+        script._load(0, ["a"], concurrency=2, duration=30, on_response=on_response)
+    # The clients stop at once, not at the 30 s deadline.
+    assert time.monotonic() - start < 5
+    assert not [
+        thread
+        for thread in threading.enumerate()
+        if thread.name != "MainThread" and thread.is_alive() and not thread.daemon
+    ]
+
+
+class _FakeServer:
+    stopped = False
+
+    def __init__(self, predictors, threads, port, device):
+        pass
+
+    def wait_ready(self):
+        pass
+
+    def resources(self):
+        return {"detail": "boom"}
+
+    def stop(self):
+        _FakeServer.stopped = True
+
+
+def test_run_scenario_stops_on_an_unreadable_first_resources(script, monkeypatch):
+    monkeypatch.setattr(script, "Server", _FakeServer)
+    args = types.SimpleNamespace(
+        threads=2, port=0, device="0", concurrency=1, warmup=0, duration=0
+    )
+
+    with pytest.raises(RuntimeError, match="does not report the worker"):
+        script.run_scenario(script.SCENARIOS["shared-2"], args)
+    assert _FakeServer.stopped

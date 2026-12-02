@@ -546,18 +546,16 @@ def _load(port, names, concurrency, duration, on_response=None):
     }
     lock = threading.Lock()
     deadline = time.monotonic() + duration
+    stop = threading.Event()
 
     def client(name, index):
         seed = index
-        while time.monotonic() < deadline:
+        while time.monotonic() < deadline and not stop.is_set():
             start = time.perf_counter()
             status, body = _request(port, "POST", route_path(name), {"seed": seed})
             latency = (time.perf_counter() - start) * 1000
             seed += concurrency
-            # A request still in flight at the deadline is not counted: the
-            # throughput is over exactly duration seconds.
-            if time.monotonic() > deadline:
-                break
+            late = time.monotonic() > deadline
             with lock:
                 entry = results[name]
                 try:
@@ -566,9 +564,13 @@ def _load(port, names, concurrency, duration, on_response=None):
                     # A 200 whose body is not the predictor's result.
                     status = None
                 if status == 200:
-                    entry["latencies"].append(latency)
-                    if peak is not None:
-                        entry["peak"] = max(entry["peak"] or 0, peak)
+                    # A success that ends after the deadline is not counted: the
+                    # throughput is over exactly duration seconds. A late failure
+                    # still is.
+                    if not late:
+                        entry["latencies"].append(latency)
+                        if peak is not None:
+                            entry["peak"] = max(entry["peak"] or 0, peak)
                 else:
                     entry["errors"] += 1
                     detail = body.get("detail", "") if isinstance(body, dict) else ""
@@ -582,10 +584,16 @@ def _load(port, names, concurrency, duration, on_response=None):
     ]
     for thread in threads:
         thread.start()
-    if on_response is not None:
-        on_response()
-    for thread in threads:
-        thread.join()
+    try:
+        if on_response is not None:
+            on_response()
+    except BaseException:
+        # Stop the clients now rather than at the deadline.
+        stop.set()
+        raise
+    finally:
+        for thread in threads:
+            thread.join()
     return results
 
 
@@ -625,6 +633,20 @@ def run_scenario(predictors, args, overshoot=False):
     try:
         server.wait_ready()
         before = _workers(server.resources(), names)
+        unread = [
+            name
+            for name in names
+            if before[name]["pid"] is None
+            or (
+                overshoot
+                and name == OVERSHOOT_TARGET
+                and before[name]["cap_mb"] is None
+            )
+        ]
+        if unread:
+            raise RuntimeError(
+                f"/resources does not report the worker (or its cap) of {unread}"
+            )
         # Its latencies are discarded, its errors are not.
         warmup = _load(args.port, names, args.concurrency, args.warmup)
 
