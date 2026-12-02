@@ -114,6 +114,19 @@ class Predictor(BasePredictor):
 
 Save this file in your project directory according to the path specified in your `cogito.yaml` file.
 
+A predictor may also implement the optional `predict_batch`, as `def` or `async def`. It receives a list of validated inputs and returns a list with one result per input. Returning the results in the same order as the inputs is the predictor's responsibility: Cogito does not reorder or check them. Its type hints, `Annotated` constraints and `Field(...)` defaults included, drive the batch request and response models, as `predict`'s do. No endpoint serves `predict_batch` yet: implementing it has no effect on the HTTP API for now.
+
+```python
+class Item(BaseModel):
+    input_text: str
+
+class Predictor(BasePredictor):
+    ...
+
+    async def predict_batch(self, inputs: list[Item]) -> list[PredictResponse]:
+        return [PredictResponse(result="Prediction result", score=0.95) for _ in inputs]
+```
+
 ### Developing a Training Class (Optional)
 
 For model training capabilities, extend the `BaseTrainer` class:
@@ -524,6 +537,8 @@ How strictly the caps hold depends on the host:
 - **CUDA MPS** (recommended when predictors share a GPU): start the MPS control daemon (`nvidia-cuda-mps-control -d`) before cogito. Each worker gets a hard memory cap (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`) and its compute share (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`, Volta and newer). Isolation is partial: every worker on a GPU shares the MPS server, so a fatal GPU fault in one predictor (e.g. an illegal memory access) can break the others. Cogito then restarts every worker on that GPU together; a worker that exits on its own is restarted with an exponential backoff.
 - **Without MPS** (degraded mode): the predictors are still placed, but the compute share is not enforced and the memory cap only applies to PyTorch's allocator (when `torch` is installed). Cogito logs `GPU limits are not enforced: CUDA MPS is not running (degraded mode)` once at startup, naming each affected predictor.
 - **MIG** (Multi-Instance GPU) placement, which would give each predictor full fault isolation, is not supported yet.
+
+On Kubernetes, the NVIDIA device plugin can run the MPS control daemon for you: see [Running Cogito on Kubernetes with the NVIDIA Device Plugin and CUDA MPS](docs/kubernetes-mps.md).
 
 A predictor that runs out of its memory cap gets a `PredictorOutOfMemoryError` (an HTTP 500 that names the predictor and its cap) without affecting the others: see [Degraded Mode and Out-of-Memory Errors](#degraded-mode-and-out-of-memory-errors). To check the caps on your GPU, see [Validating GPU Limits on a Real GPU](#validating-gpu-limits-on-a-real-gpu).
 
