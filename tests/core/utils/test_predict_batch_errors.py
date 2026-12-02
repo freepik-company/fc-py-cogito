@@ -92,7 +92,6 @@ class AsyncRaisesError(RaisesError):
 
 def batch_failures():
     return [
-        BadRequestError("bad input"),
         PredictorOutOfMemoryError("P", None, "out of memory"),
         WorkerTimeoutError("P", 1.0),
         WorkerUnavailableError("P", "down"),
@@ -107,6 +106,16 @@ def batch_hint(hint):
             return []
 
     return Hinted()
+
+
+class WrongLengthWithError(PredictOnly):
+    """An override that returns a single item, the error it was built with."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        return [self.error]
 
 
 class EmptyMessage(Exception):
@@ -158,7 +167,11 @@ class TestOverrideReturnsItemErrors(unittest.TestCase):
             items,
             [
                 {"status": "ok", "result": Result(length=1)},
-                {"status": "error", "error": ErrorResponse(message="bad bad")},
+                {
+                    "status": "error",
+                    "kind": "internal",
+                    "error": ErrorResponse(message="bad bad"),
+                },
                 {"status": "ok", "result": Result(length=1)},
             ],
         )
@@ -185,6 +198,7 @@ class TestBatchFailures(unittest.TestCase):
                 with self.subTest(error=repr(error)):
                     self.assertTrue(fails_the_batch(error))
             self.assertFalse(fails_the_batch(ValueError("item")))
+            self.assertFalse(fails_the_batch(BadRequestError("bad input")))
 
     def test_a_fatal_cuda_message_without_a_faulted_context_is_an_item_error(self):
         with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=False):
@@ -222,11 +236,85 @@ class TestBatchFailures(unittest.TestCase):
                 self.assertIsInstance(results[1], ValueError)
                 self.assertEqual(predictor.calls, ["a", "boom", "c"])
 
+    def test_a_batch_failure_wins_over_a_wrong_length(self):
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            for error in batch_failures():
+                with self.subTest(error=repr(error)):
+                    predictor = WrongLengthWithError(error)
+
+                    with self.assertRaises(type(error)) as raised_error:
+                        run(predictor, ITEMS)
+                    self.assertIs(raised_error.exception, error)
+
+    def test_a_wrong_length_with_only_item_errors_still_raises(self):
+        predictor = WrongLengthWithError(BadRequestError("bad input"))
+
+        with self.assertRaisesRegex(ValueError, "got 1 results for 3 inputs"):
+            run(predictor, ITEMS)
+
     def test_base_exceptions_are_never_caught(self):
         predictor = RaisesError(KeyboardInterrupt())
 
         with self.assertRaises(KeyboardInterrupt):
             run(predictor, [{"text": "boom"}, {"text": "a"}])
+
+
+class TestBadRequestIsAnItemError(unittest.TestCase):
+    def assert_bad_request_item(self, item, message):
+        self.assertEqual(
+            item,
+            {
+                "status": "error",
+                "kind": "bad_request",
+                "error": ErrorResponse(message=message),
+            },
+        )
+        self.assertIsNone(item["error"].traceback)
+
+    def test_raised_by_predict_the_loop_goes_on(self):
+        for predictor_class in (RaisesError, AsyncRaisesError):
+            with self.subTest(predictor=predictor_class.__name__):
+                predictor = predictor_class(BadRequestError("bad prompt"))
+                inputs = [{"text": "a"}, {"text": "boom"}, {"text": "cd"}]
+
+                results = run(predictor, inputs)
+                with self.assertLogs(level="WARNING") as logs:
+                    items = batch_item_responses(results, return_traceback=True)
+
+                self.assertEqual(predictor.calls, ["a", "boom", "cd"])
+                self.assertEqual(items[0]["result"], Result(length=1))
+                self.assert_bad_request_item(items[1], "bad prompt")
+                self.assertEqual(items[2]["result"], Result(length=2))
+                self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
+
+    def test_returned_by_an_override_the_others_are_kept(self):
+        error = raised(BadRequestError("bad image url"))
+
+        results = run(ReturnsError(error), ITEMS)
+        with self.assertLogs(level="WARNING") as logs:
+            items = batch_item_responses(results, return_traceback=True)
+
+        self.assertEqual([item["status"] for item in items], ["ok", "error", "ok"])
+        self.assert_bad_request_item(items[1], "bad image url")
+        self.assertEqual([r.levelname for r in logs.records], ["WARNING"])
+
+    def test_it_is_told_apart_from_a_server_failure(self):
+        model = get_predictor_batch_return_type(SyncErrorBatch())
+        with self.assertLogs(level="WARNING"):
+            items = batch_item_responses(
+                [BadRequestError("rejected"), ValueError("crashed")]
+            )
+
+        response = model(inference_time_seconds=0.1, result=items)
+
+        self.assertEqual(
+            [item.kind for item in response.result], ["bad_request", "internal"]
+        )
+        with self.assertRaises(ValidationError):
+            model(
+                inference_time_seconds=0.1,
+                result=[{**failed("x"), "kind": "unknown"}],
+            )
 
 
 class TestBatchItemResponses(unittest.TestCase):

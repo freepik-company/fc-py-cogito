@@ -35,7 +35,12 @@ class BatchItemResult(BaseModel):
 
 
 class BatchItemError(BaseModel):
-    """One item of a batch response that failed: its error under "error"."""
+    """One item of a batch response that failed: its error under "error".
+
+    kind tells a rejected input ("bad_request", a BadRequestError, never with
+    a traceback) from a failure of the predictor ("internal").
+    """
 
     status: Literal["error"] = "error"
+    kind: Literal["bad_request", "internal"] = "internal"
     error: ErrorResponse

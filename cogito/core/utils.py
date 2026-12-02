@@ -376,15 +376,16 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     inputs = list(inputs)
     if overrides_predict_batch(predictor):
         results = await _call(predictor.predict_batch, inputs)
+        # Before the length check, so a batch failure keeps its own handler.
+        for result in results if isinstance(results, (list, tuple)) else ():
+            if isinstance(result, Exception) and fails_the_batch(result):
+                raise result
         if not isinstance(results, list) or len(results) != len(inputs):
             raise ValueError(
                 f"{type(predictor).__name__}.predict_batch must return a list "
                 f"with one result per input: got {_describe(results)} for "
                 f"{len(inputs)} inputs"
             )
-        for result in results:
-            if isinstance(result, Exception) and fails_the_batch(result):
-                raise result
         return results
 
     all_kwargs = [_predict_kwargs(item, type(predictor)) for item in inputs]
@@ -400,9 +401,9 @@ async def _predict_item(predictor: BasePredictor, kwargs: Dict[str, Any]) -> Any
         return e
 
 
-# Answered by their own exception handlers, as in the single-item handler.
+# Resource and worker errors, answered by their own exception handlers. A
+# BadRequestError is not one: in a batch it is the error of its item.
 BATCH_FAILURE_ERRORS = (
-    BadRequestError,
     PredictorOutOfMemoryError,
     WorkerTimeoutError,
     WorkerUnavailableError,
@@ -412,9 +413,9 @@ BATCH_FAILURE_ERRORS = (
 def fails_the_batch(error: Exception) -> bool:
     """Whether an item's error fails the whole batch instead of only its item.
 
-    That is one of BATCH_FAILURE_ERRORS, which the single-item handler
-    re-raises for their own handlers, a CUDA out-of-memory error, or a fatal
-    CUDA error confirmed on the CUDA context, as the worker classifies them.
+    That is a resource or worker error: one of BATCH_FAILURE_ERRORS, a CUDA
+    out-of-memory error, or a fatal CUDA error confirmed on the CUDA context,
+    as the worker classifies them.
     """
     return (
         isinstance(error, BATCH_FAILURE_ERRORS)
@@ -430,22 +431,45 @@ def batch_item_responses(
 
     A result becomes ``{"status": "ok", "result": result}``. An Exception
     among the results of run_predict_batch becomes ``{"status": "error",
-    "error": ErrorResponse}``, with its message, and its traceback when
-    return_traceback, as the single-item handler answers; a
-    WorkerPredictionError keeps the predictor's own message and traceback.
-    Every failure is logged. <Class>BatchResponse validates the list.
+    "kind": ..., "error": ErrorResponse}``:
+
+    - a BadRequestError, a rejected input, has kind "bad_request", its message
+      and never a traceback, and is logged as a warning;
+    - any other error has kind "internal", its message, and its traceback when
+      return_traceback, as the single-item handler answers; a
+      WorkerPredictionError keeps the predictor's own message and traceback.
+      It is logged as an error.
+
+    <Class>BatchResponse validates the list.
     """
     return [
         (
-            {
-                "status": "error",
-                "error": _item_error_response(result, return_traceback, predictor),
-            }
+            _item_error(result, return_traceback, predictor)
             if isinstance(result, Exception)
             else {"status": "ok", "result": result}
         )
         for result in results
     ]
+
+
+def _item_error(
+    error: Exception, return_traceback: bool, predictor: Optional[str]
+) -> Dict[str, Any]:
+    if isinstance(error, BadRequestError):
+        message = error.message or _error_message(error)
+        logging.warning(
+            "batch item rejected: %s", message, extra={"predictor": predictor}
+        )
+        return {
+            "status": "error",
+            "kind": "bad_request",
+            "error": ErrorResponse(message=message),
+        }
+    return {
+        "status": "error",
+        "kind": "internal",
+        "error": _item_error_response(error, return_traceback, predictor),
+    }
 
 
 def _item_error_response(
