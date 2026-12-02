@@ -29,12 +29,15 @@ Scenarios, on a single GPU (--device):
 
 The scenarios run --repeats times, interleaved, and the report takes the medians.
 GPU memory is sampled with nvidia-smi during the load and reported as the maximum
-observed. Under MPS some drivers do not list the workers' PIDs in nvidia-smi, and
-their memory is then N/A; the device-wide maximum and each worker's own PyTorch
-peak (reserved memory) are reported in both modes. Without MPS gpu_compute is not enforced.
+observed. A worker's own row needs nvidia-smi to list its PID as cogito sees it:
+under MPS some drivers list no PIDs, and in a container nvidia-smi lists host PIDs
+or none, so the per-process memory is then N/A. The device-wide maximum and each
+worker's own PyTorch peak (reserved memory) are reported in every case. Without MPS gpu_compute is not enforced.
 
-It prints a JSON report and exits 1 if a request fails outside the induced OOM, a
-worker restarts, or an overshoot check fails.
+A scenario that fails to run (the server or a worker dying) is recorded and the
+others go on. It prints a JSON report and exits 1 if a scenario fails to run, a
+request fails outside the induced OOM, a worker restarts, or an overshoot check
+fails.
 """
 
 import argparse
@@ -242,6 +245,7 @@ def aggregate(runs):
             "runs": len(metrics),
             "requests": sum(m["requests"] for m in metrics),
             "errors": sum(m["errors"] for m in metrics),
+            "warmup_errors": sum(m.get("warmup_errors", 0) for m in metrics),
             "oom": sum(m["oom"] for m in metrics),
             "restarted": any(m["restarted"] for m in metrics),
             **{
@@ -368,6 +372,9 @@ def render_table(reports):
                 for check, passed in overshoot["checks"].items()
             ]
             lines.append(f"- detail: `{overshoot['response']['detail']}`")
+        if report.get("errors"):
+            lines += ["", "Runs that failed:", ""]
+            lines += [f"- ❌ {error}" for error in report["errors"]]
         lines.append("")
     return "\n".join(lines)
 
@@ -390,10 +397,12 @@ def _request(port, method, path, body=None, timeout=300):
     except urllib.error.HTTPError as error:
         try:
             return error.code, json.loads(error.read() or b"{}")
-        except ValueError:
+        except Exception:
             return error.code, {}
-    except (urllib.error.URLError, OSError) as error:
-        return None, {"detail": str(error)}
+    except Exception as error:
+        # URLError, OSError, http.client.HTTPException (IncompleteRead...), a body
+        # that is not JSON: the request failed, and the client must go on.
+        return None, {"detail": f"{type(error).__name__}: {error}"}
 
 
 class Server:
@@ -453,15 +462,36 @@ class Server:
     def resources(self):
         return _request(self.port, "GET", "/resources", timeout=30)[1]
 
-    def stop(self):
-        if self.process.poll() is None:
+    def stop(self, timeout=120):
+        """
+        Stop the server and every worker in its process group, and wait until the
+        whole group is gone: the next scenario must not share the GPU, or its
+        port, with workers still releasing theirs.
+        """
+        try:
             os.killpg(self.process.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        if not _wait_group_gone(self.process, timeout):
             try:
-                self.process.wait(timeout=120)
-            except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid, signal.SIGKILL)
-                self.process.wait()
+            except ProcessLookupError:
+                pass
+            _wait_group_gone(self.process, timeout)
         self.log.close()
+
+
+def _wait_group_gone(process, timeout):
+    """Whether the process group led by process ended within timeout seconds."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        process.poll()
+        try:
+            os.killpg(process.pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.2)
+    return False
 
 
 class VramSampler(threading.Thread):
@@ -508,7 +538,8 @@ class VramSampler(threading.Thread):
 def _load(port, names, concurrency, duration, on_response=None):
     """
     Drive every predictor at once for duration seconds; per predictor, its
-    successful latencies, error count, OOM count and highest PyTorch peak.
+    successful latencies, error count, OOM count and highest PyTorch peak, of
+    the requests that finished within those seconds.
     """
     results = {
         name: {"latencies": [], "errors": 0, "oom": 0, "peak": None} for name in names
@@ -523,16 +554,25 @@ def _load(port, names, concurrency, duration, on_response=None):
             status, body = _request(port, "POST", route_path(name), {"seed": seed})
             latency = (time.perf_counter() - start) * 1000
             seed += concurrency
+            # A request still in flight at the deadline is not counted: the
+            # throughput is over exactly duration seconds.
+            if time.monotonic() > deadline:
+                break
             with lock:
                 entry = results[name]
+                try:
+                    peak = body["result"]["peak_reserved_mb"] if status == 200 else None
+                except (KeyError, TypeError):
+                    # A 200 whose body is not the predictor's result.
+                    status = None
                 if status == 200:
                     entry["latencies"].append(latency)
-                    peak = body.get("result", {}).get("peak_reserved_mb")
                     if peak is not None:
                         entry["peak"] = max(entry["peak"] or 0, peak)
                 else:
                     entry["errors"] += 1
-                    if "ran out of GPU memory" in str(body.get("detail", "")):
+                    detail = body.get("detail", "") if isinstance(body, dict) else ""
+                    if "ran out of GPU memory" in str(detail):
                         entry["oom"] += 1
 
     threads = [
@@ -549,19 +589,30 @@ def _load(port, names, concurrency, duration, on_response=None):
     return results
 
 
-def _workers(resources):
-    return {
-        name: {
-            "pid": predictor["usage"]["pid"],
-            "cap_mb": (
-                None
-                if predictor["allocation"]["gpu_memory_limit"] is None
-                else predictor["allocation"]["gpu_memory_limit"] // MB
-            ),
-            "gpu_compute": predictor["allocation"]["gpu_compute"],
+def _workers(resources, names):
+    """
+    Each predictor's worker PID, memory cap and compute share from a /resources
+    payload; None for what the payload does not hold (a server or a worker that
+    died, an error response).
+    """
+    listed = resources.get("predictors") if isinstance(resources, dict) else None
+    workers = {}
+    for name in names:
+        predictor = (listed or {}).get(name) or {}
+        usage = predictor.get("usage") or {}
+        allocation = predictor.get("allocation") or {}
+        limit = allocation.get("gpu_memory_limit")
+        workers[name] = {
+            "pid": usage.get("pid"),
+            "cap_mb": None if limit is None else limit // MB,
+            "gpu_compute": allocation.get("gpu_compute"),
         }
-        for name, predictor in resources["predictors"].items()
-    }
+    return workers
+
+
+def _restarted(before, after):
+    """A worker whose PID changed, or can no longer be read, counts as restarted."""
+    return after["pid"] is None or before["pid"] != after["pid"]
 
 
 def run_scenario(predictors, args, overshoot=False):
@@ -569,11 +620,13 @@ def run_scenario(predictors, args, overshoot=False):
     # while the load keeps the others busy.
     threads = args.threads + 1 if overshoot else args.threads
     server = Server(predictors, threads, args.port, args.device)
+    names = list(predictors)
+    sampler = None
     try:
         server.wait_ready()
-        before = _workers(server.resources())
-        names = list(predictors)
-        _load(args.port, names, args.concurrency, args.warmup)
+        before = _workers(server.resources(), names)
+        # Its latencies are discarded, its errors are not.
+        warmup = _load(args.port, names, args.concurrency, args.warmup)
 
         sampler = VramSampler(args.device)
         sampler.start()
@@ -590,7 +643,6 @@ def run_scenario(predictors, args, overshoot=False):
                 {"seed": 0, "extra_mb": cap_mb + OVERSHOOT_EXTRA_MB},
             )
 
-        start = time.monotonic()
         loaded = _load(
             args.port,
             names,
@@ -598,23 +650,25 @@ def run_scenario(predictors, args, overshoot=False):
             args.duration,
             on_response=overshoot_request if overshoot else None,
         )
-        elapsed = time.monotonic() - start
         sampler.stop()
         after_request = None
         if overshoot:
             after_request = _request(
                 args.port, "POST", route_path(OVERSHOOT_TARGET), {"seed": 1}
             )
-        after = _workers(server.resources())
+        after = _workers(server.resources(), names)
     finally:
+        if sampler is not None and sampler.is_alive():
+            sampler.stop()
         server.stop()
 
     result = {"predictors": {}, "device_vram_max_observed_mb": sampler.device_max}
     for name in names:
         data = loaded[name]
         result["predictors"][name] = {
-            **summarize(data["latencies"], data["errors"], data["oom"], elapsed),
-            "restarted": before[name]["pid"] != after[name]["pid"],
+            **summarize(data["latencies"], data["errors"], data["oom"], args.duration),
+            "warmup_errors": warmup[name]["errors"],
+            "restarted": _restarted(before[name], after[name]),
             "vram_max_observed_mb": sampler.per_pid.get(before[name]["pid"]),
             "torch_peak_reserved_mb": data["peak"],
             "cap_mb": before[name]["cap_mb"],
@@ -643,7 +697,7 @@ def run_scenario(predictors, args, overshoot=False):
                 (status, body),
                 siblings,
                 after_request,
-                any(before[n]["pid"] != after[n]["pid"] for n in names),
+                any(_restarted(before[n], after[n]) for n in names),
             ),
         }
     return result
@@ -673,13 +727,39 @@ def _gpu(device):
     }
 
 
+def attempt(report, label, run):
+    """
+    run() or, if it raises, None with the error recorded in report["errors"]: one
+    scenario that fails (a worker or the server dying) must not discard the
+    results of the others.
+    """
+    try:
+        return run()
+    except Exception as error:
+        message = f"{label}: {type(error).__name__}: {error}"
+        print(f"ERROR {message}", file=sys.stderr)
+        report.setdefault("errors", []).append(message)
+        return None
+
+
 def failures(report):
     """Every check the report fails, as text."""
-    failed = []
-    for scenario, result in report["scenarios"].items():
+    failed = list(report.get("errors", []))
+    runs = list(report["scenarios"].items())
+    overshoot = report.get("overshoot") or {}
+    if "run" in overshoot:
+        # The overshooting request is not in these counters: every error in
+        # them, the target's included, is a failure.
+        runs.append(("overshoot", overshoot["run"]))
+    for scenario, result in runs:
         for name, metrics in result["predictors"].items():
             if metrics["errors"]:
                 failed.append(f"{scenario}/{name}: {metrics['errors']} failed requests")
+            if metrics.get("warmup_errors"):
+                failed.append(
+                    f"{scenario}/{name}: {metrics['warmup_errors']} failed warm-up "
+                    "requests"
+                )
             if metrics["restarted"]:
                 failed.append(f"{scenario}/{name}: worker restarted")
     for check, passed in (report.get("overshoot") or {}).get("checks", {}).items():
@@ -729,12 +809,19 @@ def main():
     # Interleaved: a change in clocks or temperature hits every scenario.
     for repeat in range(args.repeats):
         for scenario, predictors in SCENARIOS.items():
-            print(f"run {repeat + 1}/{args.repeats}: {scenario}", file=sys.stderr)
-            report["runs"][scenario].append(run_scenario(predictors, args))
+            label = f"run {repeat + 1}/{args.repeats}: {scenario}"
+            print(label, file=sys.stderr)
+            result = attempt(report, label, lambda: run_scenario(predictors, args))
+            if result is not None:
+                report["runs"][scenario].append(result)
     print("overshoot", file=sys.stderr)
-    report["overshoot"] = run_scenario(SCENARIOS["shared-3"], args, overshoot=True)
+    report["overshoot"] = attempt(
+        report,
+        "overshoot",
+        lambda: run_scenario(SCENARIOS["shared-3"], args, overshoot=True),
+    )
     report["scenarios"] = {
-        scenario: aggregate(runs) for scenario, runs in report["runs"].items()
+        scenario: aggregate(runs) for scenario, runs in report["runs"].items() if runs
     }
     report["comparison"] = compare(report["scenarios"])
     print(json.dumps(report, indent=2))

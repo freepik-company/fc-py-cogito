@@ -1,4 +1,9 @@
+import http.client
 import importlib.util
+import os
+import signal
+import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -208,3 +213,148 @@ def test_render_table_marks_unknown_memory_and_unenforced_compute(script):
     assert "| N/A |" in table
     assert "| 1.0x | 1.0x |" in table
     assert "✅ overshooting request is a 500" in table
+
+
+def test_attempt_records_a_failing_run_and_goes_on(script):
+    report = {}
+
+    def crash():
+        raise KeyError("pid")
+
+    assert script.attempt(report, "run 1/3: shared-2", crash) is None
+    assert script.attempt(report, "run 1/3: shared-3", lambda: {"ok": 1}) == {"ok": 1}
+    assert report["errors"] == ["run 1/3: shared-2: KeyError: 'pid'"]
+
+
+def test_failures_and_table_list_runs_that_failed(script):
+    report = {**_report(True), "errors": ["overshoot: RuntimeError: died"]}
+
+    assert script.failures(report)[0] == "overshoot: RuntimeError: died"
+    assert "❌ overshoot: RuntimeError: died" in script.render_table([report])
+
+
+def test_render_table_without_overshoot_result(script):
+    table = script.render_table([{**_report(True), "overshoot": None}])
+
+    assert "Induced OOM" not in table
+
+
+def test_load_counts_only_requests_finished_before_the_deadline(script, monkeypatch):
+    def slow_request(port, method, path, body=None, timeout=300):
+        time.sleep(0.15)
+        return 200, {"result": {"peak_reserved_mb": 10}}
+
+    monkeypatch.setattr(script, "_request", slow_request)
+
+    loaded = script._load(0, ["a"], concurrency=1, duration=0.4)
+
+    # Requests end at 0.15, 0.30 and 0.45 s: the third ends after the deadline.
+    assert len(loaded["a"]["latencies"]) == 2
+
+
+def test_wait_group_gone_waits_for_every_process_in_the_group(script):
+    # The group leader exits at once; its child keeps the group alive.
+    process = subprocess.Popen(["sh", "-c", "sleep 30 &"], start_new_session=True)
+    process.wait()
+
+    assert not script._wait_group_gone(process, 0.5)
+    os.killpg(process.pid, signal.SIGTERM)
+    assert script._wait_group_gone(process, 5)
+
+
+def test_failures_count_warmup_errors_and_the_overshoot_target(script):
+    report = {
+        "scenarios": {
+            "shared-2": {"predictors": {"a": _metrics(warmup_errors=1)}},
+        },
+        "overshoot": {
+            "run": {
+                "predictors": {
+                    "resnet50": _metrics(errors=1),
+                    "b": _metrics(),
+                }
+            },
+            "checks": {"siblings answer every request": True},
+        },
+    }
+
+    assert script.failures(report) == [
+        "shared-2/a: 1 failed warm-up requests",
+        "overshoot/resnet50: 1 failed requests",
+    ]
+
+
+def test_aggregate_sums_warmup_errors(script):
+    runs = [
+        {
+            "predictors": {"a": _metrics(warmup_errors=2)},
+            "device_vram_max_observed_mb": 1,
+        },
+        {"predictors": {"a": _metrics()}, "device_vram_max_observed_mb": 1},
+    ]
+
+    assert script.aggregate(runs)["predictors"]["a"]["warmup_errors"] == 2
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        http.client.IncompleteRead(b"partial"),
+        http.client.RemoteDisconnected("closed"),
+        ValueError("not JSON"),
+    ],
+)
+def test_request_turns_any_failure_into_an_error_response(script, monkeypatch, error):
+    def urlopen(request, timeout):
+        raise error
+
+    monkeypatch.setattr(script.urllib.request, "urlopen", urlopen)
+
+    status, body = script._request(0, "GET", "/health-check")
+
+    assert status is None
+    assert type(error).__name__ in body["detail"]
+
+
+def test_load_counts_a_200_without_a_result_as_an_error(script, monkeypatch):
+    responses = iter([(200, ["not", "a", "dict"]), (None, {"detail": "boom"})])
+
+    def request(port, method, path, body=None, timeout=300):
+        time.sleep(0.05)
+        return next(responses, (200, {"result": {"peak_reserved_mb": 1}}))
+
+    monkeypatch.setattr(script, "_request", request)
+
+    loaded = script._load(0, ["a"], concurrency=1, duration=0.3)
+
+    assert loaded["a"]["errors"] == 2
+    assert loaded["a"]["latencies"]
+
+
+@pytest.mark.parametrize(
+    "payload", [None, {}, {"detail": "boom"}, {"predictors": {"a": {}}}]
+)
+def test_workers_tolerate_an_invalid_resources_payload(script, payload):
+    workers = script._workers(payload, ["a"])
+
+    assert workers == {"a": {"pid": None, "cap_mb": None, "gpu_compute": None}}
+    assert script._restarted({"pid": 10}, workers["a"])
+
+
+def test_workers_read_pid_cap_and_compute(script):
+    payload = {
+        "predictors": {
+            "a": {
+                "usage": {"pid": 10},
+                "allocation": {
+                    "gpu_memory_limit": 2048 * 1024 * 1024,
+                    "gpu_compute": 0.5,
+                },
+            }
+        }
+    }
+
+    workers = script._workers(payload, ["a"])
+
+    assert workers == {"a": {"pid": 10, "cap_mb": 2048, "gpu_compute": 0.5}}
+    assert not script._restarted({"pid": 10}, workers["a"])
