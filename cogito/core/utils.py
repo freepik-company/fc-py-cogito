@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import contextmanager
+import functools
 import importlib
 import inspect
 import logging
@@ -7,6 +8,7 @@ import os
 import threading
 import time
 import traceback
+import types
 from inspect import Parameter, signature
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union, get_type_hints
 
@@ -303,7 +305,8 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     fields as keyword arguments, as the single-item handler does. Each input is
     a pydantic model of predict's parameters or a mapping of them; a mapping is
     validated with predict's request model first, so it gets the same
-    validation, coercion and defaults as a single-item request. A def predict
+    validation, coercion and defaults as a single-item request. Every input is
+    validated before predict runs on any of them. A def predict
     or override runs in a worker thread, so it does not block the event loop;
     whatever it returns that is awaitable is awaited.
     """
@@ -318,13 +321,8 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
             )
         return results
 
-    _, request_model = create_request_model(
-        f"predict:{type(predictor).__name__}", predictor.predict
-    )
-    return [
-        await _call(predictor.predict, **_predict_kwargs(item, request_model))
-        for item in inputs
-    ]
+    all_kwargs = [_predict_kwargs(item, type(predictor)) for item in inputs]
+    return [await _call(predictor.predict, **kwargs) for kwargs in all_kwargs]
 
 
 async def _call(function: Callable, *args: Any, **kwargs: Any) -> Any:
@@ -343,13 +341,21 @@ def _describe(results: Any) -> str:
     return type(results).__name__
 
 
-def _predict_kwargs(item: Any, request_model: Any) -> Dict[str, Any]:
+def _predict_kwargs(item: Any, predictor_class: type) -> Dict[str, Any]:
     if not hasattr(item, "model_dump") and not hasattr(item, "dict"):
-        item = request_model(**item)
-    try:
-        return item.model_dump()
-    except AttributeError:
-        return item.dict()
+        item = _predict_request_model(predictor_class)(**item)
+    dump = getattr(item, "model_dump", None) or item.dict
+    return dump()
+
+
+@functools.lru_cache(maxsize=None)
+def _predict_request_model(predictor_class: type) -> Any:
+    # predict bound to the class: its signature and hints without self.
+    predict = types.MethodType(predictor_class.predict, predictor_class)
+    _, request_model = create_request_model(
+        f"predict:{predictor_class.__name__}", predict
+    )
+    return request_model
 
 
 def _create_request_model(descriptor, original_handler, suffix, keep_constraints=False):

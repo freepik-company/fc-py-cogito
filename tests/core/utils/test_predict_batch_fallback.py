@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from cogito import BasePredictor
 from cogito.core.utils import (
+    _predict_request_model,
     create_request_model,
     overrides_predict_batch,
     run_predict_batch,
@@ -203,7 +204,22 @@ class TestMappingInputsAreValidated(unittest.TestCase):
 
         with self.assertRaises(ValidationError):
             run(predictor, [{"text": "a"}, {}])
-        self.assertEqual(predictor.predict_calls, ["a"])
+        self.assertEqual(predictor.predict_calls, [])
+
+    def test_request_model_is_built_only_for_mappings_and_once_per_class(self):
+        predictor = SyncPredict()
+        _, request_model = create_request_model(
+            "predict:SyncPredict", predictor.predict
+        )
+        _predict_request_model.cache_clear()
+
+        run(predictor, [request_model(text="a")])
+        self.assertEqual(_predict_request_model.cache_info().currsize, 0)
+
+        run(predictor, [{"text": "a"}, {"text": "b"}])
+        run(SyncPredict(), [{"text": "c"}])
+        info = _predict_request_model.cache_info()
+        self.assertEqual((info.misses, info.currsize), (1, 1))
 
 
 class TestOverrideResultLength(unittest.TestCase):
