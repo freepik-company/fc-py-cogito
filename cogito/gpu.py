@@ -561,10 +561,11 @@ def _compute_processes(
 
 # How far back the first read of a GPU's process utilisation looks.
 _FIRST_PROCESS_UTILIZATION_WINDOW_US = 1_000_000
-# How far past the clock the utilisation cursor may run. A sample taken while the
-# NVML call ran is a little after the time read before it; a cursor further ahead
-# comes from a wall clock stepped back (NTP) or a bogus timestamp, and would hide
-# every new sample until the clock caught up with it.
+# How far past the clock a utilisation sample or cursor may be. A sample taken
+# while the NVML call ran is a little after the time read before it; anything
+# further ahead comes from a wall clock stepped back (NTP) or a bogus timestamp:
+# such a sample is ignored, and such a cursor is dropped, since it would hide every
+# new sample until the clock caught up with it.
 _CLOCK_SKEW_MARGIN_US = 5_000_000
 
 
@@ -595,7 +596,11 @@ def _process_utilization(
     newest = now
     for sample in samples:
         pid, at, sm = int(sample.pid), int(sample.timeStamp), int(sample.smUtil)
-        newest = max(newest, min(at, ahead_limit))
+        if at > ahead_limit:
+            # Stamped by a clock since stepped back, or bogus: it would win over
+            # every fresh sample of its process and freeze its value.
+            continue
+        newest = max(newest, at)
         if pid not in latest or at >= latest[pid][0]:
             latest[pid] = (at, sm if 0 <= sm <= 100 else None)
     # Only once NVML answered: a failed read leaves its samples to the next one.
