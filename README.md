@@ -1246,6 +1246,13 @@ This approach ensures that traffic is only directed to your service when it's fu
 - **Description**: Exposes Prometheus-compatible metrics about the service's performance and usage.
 - **Response**: Plain text in Prometheus exposition format
 - **Usage**: Can be scraped by Prometheus to monitor application metrics like request count, latency, and resource usage.
+- **GPU gauges**: read from the same NVML read as `/resources` (it needs the `cogito[gpu]` extra), labelled with `device`, the NVML index of the GPU, and, but for the last one, `predictor`:
+  - `gpu_allocated_fraction`: the share of the GPU allocated to the predictor, its `resources.gpus` on its device, or `1` on each device of a whole-GPU request. No series for a predictor that is not placed (`gpus: 0`) or that runs in process.
+  - `gpu_memory_used_bytes`: the device memory NVML reports for the predictor's process on the GPU.
+  - `gpu_utilization_percent`: the percent of time the predictor's process used the GPU's streaming multiprocessors since the previous read, in NVML's latest sample of it. No series when NVML has no sample of the process in that window. NVML may return no samples for an idle predictor, and `/resources` and `/metrics` share the window, so two reads close together can leave the second one without a sample. An absent series therefore proves neither that the predictor was idle nor that the read failed: `0` is exported only when NVML measured it. Dashboards and alerts should not read an absent `gpu_utilization_percent` (e.g. `absent()`) as idle or as down.
+  - `gpu_device_utilization_percent`: the utilisation of the whole GPU, every process on it.
+
+  A value that cannot be told has no series, never `0`: a GPU NVML cannot read, a process NVML does not list on the GPU (e.g. under CUDA MPS), a process outside the host's PID namespace, or several predictors in process, which share one process. A scrape waits up to 2 seconds for the NVML read; past that, or when the read fails, it answers without GPU gauges rather than with stale ones. Each application exports only its own predictors. Like `/resources`, keep it off public ingress.
 
 #### Resources Endpoint
 

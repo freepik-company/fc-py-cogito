@@ -13,9 +13,10 @@ from fastapi import FastAPI
 from fastapi.exceptions import RequestValidationError
 
 from cogito.api.handlers import (
+    GPUResourcesReader,
     create_health_check_handler,
+    create_metrics_handler,
     create_resources_handler,
-    metrics_handler,
     version_handler,
 )
 from cogito.api.responses import (
@@ -314,9 +315,12 @@ class Application:
             },
         )
 
+        # One NVML reader for /resources and the GPU gauges of /metrics.
+        gpu_reader = GPUResourcesReader(self.config, self.supervisor)
+
         self.app.add_api_route(
             "/metrics",
-            metrics_handler,
+            create_metrics_handler(gpu_reader),
             methods=["GET"],
             name="metrics",
             description="Metrics endpoint",
@@ -325,7 +329,7 @@ class Application:
 
         self.app.add_api_route(
             "/resources",
-            create_resources_handler(self.config, self.supervisor),
+            create_resources_handler(self.config, self.supervisor, reader=gpu_reader),
             methods=["GET"],
             name="resources",
             description=(

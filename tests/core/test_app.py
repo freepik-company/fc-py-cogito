@@ -18,7 +18,8 @@ from cogito.core.exceptions import (
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
-from cogito.gpu import GPUDevice, GPUInventory
+from cogito.gpu import GPUDevice, GPUInventory, GPUUsage
+from prometheus_client.parser import text_string_to_metric_families
 
 GB = 1024**3
 
@@ -763,3 +764,84 @@ def test_resources_in_worker_mode_lists_every_predictor_and_its_worker(
         assert predictor["usage"] == {"pid": pids[name], "gpu_memory_used": None}
         assert pids[name] not in (None, os.getpid())
     assert_no_worker_left()
+
+
+def _scrape_gpu_gauges(application):
+    """The GPU gauges of a real /metrics scrape, by (name, predictor, device)."""
+    [route] = [r for r in application.app.routes if r.path == "/metrics"]
+    response = asyncio.run(route.endpoint(None))
+    assert response.status_code == 200
+    return {
+        (sample.name, sample.labels.get("predictor"), sample.labels["device"]): (
+            sample.value
+        )
+        for family in text_string_to_metric_families(response.body.decode())
+        for sample in family.samples
+        if sample.name.startswith("gpu_") and sample.name != "gpu_faults_total"
+    }
+
+
+def _one_gpu(index):
+    return GPUInventory(devices=(GPUDevice(index, f"GPU-{index}", "NVIDIA L4", GB),))
+
+
+@pytest.fixture
+def gpu_usage_of_this_process(monkeypatch):
+    """Every GPU shows this process using 1024 bytes and 7% of it."""
+    pid = os.getpid()
+
+    def usage(indices, utilization_read_at=None):
+        return {
+            index: GPUUsage(
+                memory_used=0,
+                memory_free=0,
+                utilization_gpu=12,
+                utilization_memory=1,
+                processes={pid: 1024},
+                process_utilization={pid: 7},
+            )
+            for index in indices
+        }
+
+    monkeypatch.setattr(handlers, "gpu_usage", usage)
+    monkeypatch.setattr(handlers, "host_pid_namespace", lambda: True)
+
+
+def test_metrics_export_the_gpu_gauges_of_the_resources_read(
+    tmp_path,
+    echo_predictor,
+    no_workers,
+    cpu_only,
+    gpu_usage_of_this_process,
+    monkeypatch,
+):
+    monkeypatch.setattr(handlers, "gpu_inventory", lambda: _one_gpu(0))
+    application = Application(write_v2_config(tmp_path))
+
+    # The documented names, labels and values, whatever the OTel exporter adds
+    # to its own series.
+    assert _scrape_gpu_gauges(application) == {
+        ("gpu_memory_used_bytes", "echo", "0"): 1024,
+        ("gpu_utilization_percent", "echo", "0"): 7,
+        ("gpu_device_utilization_percent", None, "0"): 12,
+    }
+
+
+def test_each_application_exports_only_its_own_gpu_gauges(
+    tmp_path,
+    echo_predictor,
+    no_workers,
+    cpu_only,
+    gpu_usage_of_this_process,
+    monkeypatch,
+):
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    monkeypatch.setattr(handlers, "gpu_inventory", lambda: _one_gpu(0))
+    first = Application(write_v2_config(tmp_path / "a"))
+    # Built later, on another GPU: it must not take over the first one's gauges.
+    monkeypatch.setattr(handlers, "gpu_inventory", lambda: _one_gpu(1))
+    second = Application(write_v2_config(tmp_path / "b"))
+
+    assert {key[2] for key in _scrape_gpu_gauges(first)} == {"0"}
+    assert {key[2] for key in _scrape_gpu_gauges(second)} == {"1"}

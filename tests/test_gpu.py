@@ -983,3 +983,185 @@ def test_gpu_usage_of_no_gpu_does_not_touch_nvml(fake_nvml):
 
     assert gpu_usage([]) == {}
     assert nvml.shutdowns == 0
+
+
+class FakeUtilizationNvml(FakeNvml):
+    """FakeNvml with per-process utilisation samples, by index."""
+
+    NVML_ERROR_NOT_FOUND = 6
+    NVMLError = FakeNvmlError
+
+    def __init__(self, devices, samples=None, **kwargs):
+        super().__init__(devices, **kwargs)
+        # By index: [(pid, timeStamp, smUtil)] or an exception.
+        self.samples = samples or {}
+        self.since = []
+
+    def nvmlDeviceGetProcessUtilization(self, handle, timeStamp):
+        self.since.append((handle, timeStamp))
+        samples = self.samples.get(handle, [])
+        if isinstance(samples, Exception):
+            raise samples
+        return [
+            types.SimpleNamespace(pid=pid, timeStamp=at, smUtil=sm, memUtil=0)
+            for pid, at, sm in samples
+        ]
+
+
+@pytest.fixture
+def utilization_nvml(monkeypatch):
+    def install(**kwargs):
+        nvml = FakeUtilizationNvml(THREE_GPUS, **kwargs)
+        monkeypatch.setitem(sys.modules, "pynvml", nvml)
+        return nvml
+
+    return install
+
+
+def test_gpu_usage_reads_the_latest_utilisation_of_each_process(utilization_nvml):
+    utilization_nvml(
+        samples={
+            0: [(11, 2, 40), (11, 1, 90), (22, 1, 5), (33, 1, 2**32 - 1)],
+        }
+    )
+
+    # An invalid value is unknown, not a percentage.
+    assert gpu_usage([0])[0].process_utilization == {11: 40, 22: 5, 33: None}
+
+
+def test_gpu_usage_without_samples_has_no_process_utilisation(utilization_nvml):
+    utilization_nvml(
+        samples={0: FakeNvmlError(FakeUtilizationNvml.NVML_ERROR_NOT_FOUND)}
+    )
+
+    assert gpu_usage([0])[0].process_utilization == {}
+
+
+def test_gpu_usage_without_process_utilisation_keeps_it_unknown(utilization_nvml):
+    utilization_nvml(samples={0: FakeNvmlError(3)})
+
+    usage = gpu_usage([0])[0]
+
+    assert usage.process_utilization is None
+    assert usage.processes == {}
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """time.time() for gpu: each read takes the next value, the last one stays."""
+    now = []
+    # Patches time.time for everything: the last value stays for other callers.
+    monkeypatch.setattr(
+        gpu.time, "time", lambda: now.pop(0) if len(now) > 1 else now[0]
+    )
+    return now
+
+
+def test_gpu_usage_reads_the_samples_since_the_previous_read(utilization_nvml, clock):
+    nvml = utilization_nvml()
+    clock.extend([100.0, 103.5])
+    read_at = {}
+
+    gpu_usage([0], read_at)
+    gpu_usage([0], read_at)
+
+    # The first read looks one second back, the next one since the first.
+    assert nvml.since == [(0, 99_000_000), (0, 100_000_000)]
+    assert read_at == {0: 103_500_000}
+
+
+def test_gpu_usage_keeps_the_window_of_a_failed_utilisation_read(
+    utilization_nvml, clock
+):
+    nvml = utilization_nvml(samples={0: FakeNvmlError(15)})
+    clock.extend([100.0, 101.0, 102.0])
+    read_at = {0: 99_000_000}
+
+    assert gpu_usage([0], read_at)[0].process_utilization is None
+    nvml.samples = {}
+    gpu_usage([0], read_at)
+
+    # The failed read moved nothing: the next one still asks from 99 s.
+    assert nvml.since == [(0, 99_000_000), (0, 99_000_000)]
+    assert read_at == {0: 101_000_000}
+
+
+def test_gpu_usage_callers_keep_their_own_utilisation_window(utilization_nvml, clock):
+    nvml = utilization_nvml()
+    clock.extend([100.0, 101.0, 102.0])
+    first, second = {}, {}
+
+    gpu_usage([0], first)
+    gpu_usage([0], second)
+    gpu_usage([0], first)
+
+    # The second caller's read does not move the first one's window.
+    assert nvml.since == [(0, 99_000_000), (0, 100_000_000), (0, 100_000_000)]
+
+
+class CursorNvml(FakeUtilizationNvml):
+    """Returns only the samples after the cursor it is given, as NVML does."""
+
+    def nvmlDeviceGetProcessUtilization(self, handle, timeStamp):
+        self.since.append((handle, timeStamp))
+        samples = [
+            sample for sample in self.samples.get(handle, []) if sample[1] > timeStamp
+        ]
+        if not samples:
+            raise FakeNvmlError(self.NVML_ERROR_NOT_FOUND)
+        return [
+            types.SimpleNamespace(pid=pid, timeStamp=at, smUtil=sm, memUtil=0)
+            for pid, at, sm in samples
+        ]
+
+
+def test_gpu_usage_never_returns_a_sample_twice(monkeypatch, clock):
+    # Taken while the first call ran: after the time read before it.
+    nvml = CursorNvml(THREE_GPUS, samples={0: [(7, 100_500_000, 40)]})
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    clock.extend([100.0, 100.2])
+    read_at = {}
+
+    first = gpu_usage([0], read_at)[0].process_utilization
+    second = gpu_usage([0], read_at)[0].process_utilization
+
+    assert first == {7: 40}
+    # No new sample: nothing to export, not the same sample again.
+    assert second == {}
+    assert nvml.since == [(0, 99_000_000), (0, 100_500_000)]
+    # The cursor never goes back to the later, earlier clock reading.
+    assert read_at == {0: 100_500_000}
+
+
+def test_gpu_usage_recovers_after_the_clock_steps_back(monkeypatch, clock):
+    # The cursor came from a clock an hour ahead (e.g. before an NTP step back).
+    nvml = CursorNvml(THREE_GPUS, samples={0: [(7, 99_500_000, 40)]})
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    clock.extend([100.0])
+    read_at = {0: 3_700_000_000}
+
+    usage = gpu_usage([0], read_at)[0].process_utilization
+
+    assert usage == {7: 40}
+    # Read as a first read, and the cursor is back with the clock.
+    assert nvml.since == [(0, 99_000_000)]
+    assert read_at == {0: 100_000_000}
+
+
+def test_gpu_usage_ignores_samples_stamped_past_the_clock(monkeypatch, clock):
+    # NVML returns a sample stamped an hour ahead on every read, next to fresh ones.
+    future = (7, 3_700_000_000, 40)
+    nvml = CursorNvml(THREE_GPUS, samples={0: [future, (7, 99_500_000, 30)]})
+    monkeypatch.setitem(sys.modules, "pynvml", nvml)
+    clock.extend([100.0, 101.0])
+    read_at = {}
+
+    first = gpu_usage([0], read_at)[0].process_utilization
+    nvml.samples[0].append((7, 100_500_000, 60))
+    second = gpu_usage([0], read_at)[0].process_utilization
+
+    # The fresh sample wins every time; the future one never moves the cursor.
+    assert first == {7: 30}
+    assert second == {7: 60}
+    assert nvml.since == [(0, 99_000_000), (0, 100_000_000)]
+    assert read_at == {0: 101_000_000}
