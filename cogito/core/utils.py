@@ -10,6 +10,7 @@ import time
 import traceback
 import types
 from inspect import Parameter, signature
+import collections.abc
 from typing import (
     Annotated,
     Any,
@@ -18,6 +19,8 @@ from typing import (
     Iterator,
     List,
     Optional,
+    Sequence,
+    Tuple,
     Union,
     get_args,
     get_origin,
@@ -31,9 +34,15 @@ except ImportError:
     # Pydantic v1
     from pydantic.fields import Field
 
+from pydantic import Field as PydanticField
 from pydantic import create_model
 
-from cogito.api.responses import ErrorResponse, ResultResponse
+from cogito.api.responses import (
+    BatchItemError,
+    BatchItemResult,
+    ErrorResponse,
+    ResultResponse,
+)
 from cogito.core.config.file import ConfigFile
 from cogito.core.exceptions import (
     ModelDownloadError,
@@ -47,6 +56,7 @@ from cogito.core.exceptions import (
 from cogito.core.metrics import inference_duration_histogram
 from cogito.core.model_store import download_gcp_model, download_huggingface_model
 from cogito.core.models import BasePredictor
+from cogito.gpu import cuda_context_faulted, is_cuda_out_of_memory, is_fatal_gpu_error
 
 
 def instance_class(class_path) -> Any:
@@ -104,34 +114,54 @@ def get_predictor_batch_return_type(
 ):
     """Response model of the predictor's predict_batch override.
 
-    The result is typed with the return hint of the concrete override, so an
-    ``async def predict_batch(...) -> List[R]`` validates ``List[R]``. Each item
-    may also be an ErrorResponse, the error of an item that failed: a
-    ``List[R]`` hint becomes ``List[Union[R, ErrorResponse]]``, Annotated
-    metadata kept. The model is named after name, the predictor's class name by
-    default.
+    The result is typed with the return hint of the concrete override: each
+    item of ``List[R]``, ``Sequence[R]``, ``Tuple[R, ...]`` or
+    ``Optional[List[R]]`` (Annotated metadata kept) is either
+    ``{"status": "ok", "result": R}`` or ``{"status": "error", "error":
+    ErrorResponse}``, told apart by status, as batch_item_responses builds
+    them. Any other return hint raises a TypeError. The model is named after
+    name, the predictor's class name by default.
     """
     predict_batch = type(predictor).predict_batch
     _check_predict_batch_override(predict_batch)
     return_type = get_type_hints(predict_batch, include_extras=True).get(
         "return", List[Any]
     )
-    return_type = _with_item_errors(return_type)
+    model_name = f"{name or predictor.__class__.__name__}BatchResponse"
+    return_type = _with_batch_items(return_type, f"{model_name}Item", return_type)
 
-    return _result_response_model(
-        f"{name or predictor.__class__.__name__}BatchResponse", return_type
+    return _result_response_model(model_name, return_type)
+
+
+def _with_batch_items(return_type: Any, item_name: str, hint: Any) -> Any:
+    """Replace the item type R of a batch return hint with its item union."""
+    origin = get_origin(return_type)
+    args = get_args(return_type)
+    if origin is Annotated:
+        return Annotated[(_with_batch_items(args[0], item_name, hint), *args[1:])]
+    if origin in (Union, types.UnionType) and len(args) == 2 and type(None) in args:
+        (inner,) = [arg for arg in args if arg is not type(None)]
+        return Optional[_with_batch_items(inner, item_name, hint)]
+    if return_type is list or origin is list:
+        return List[_batch_item(item_name, args[0] if args else Any)]
+    if origin is collections.abc.Sequence:
+        return Sequence[_batch_item(item_name, args[0] if args else Any)]
+    if origin is tuple and len(args) == 2 and args[1] is Ellipsis:
+        return Tuple[_batch_item(item_name, args[0]), ...]
+    raise TypeError(
+        f"predict_batch must be annotated to return List[R], Sequence[R], "
+        f"Tuple[R, ...] or Optional[List[R]] to build its batch response "
+        f"model: got {hint!r}"
     )
 
 
-def _with_item_errors(return_type: Any) -> Any:
-    """Widen the item type of a list hint to Union[item, ErrorResponse]."""
-    if get_origin(return_type) is Annotated:
-        inner, *metadata = get_args(return_type)
-        return Annotated[(_with_item_errors(inner), *metadata)]
-    if get_origin(return_type) in (list, List):
-        (item_type,) = get_args(return_type) or (Any,)
-        return List[Union[item_type, ErrorResponse]]
-    return return_type
+def _batch_item(item_name: str, item_type: Any) -> Any:
+    result_model = create_model(
+        f"{item_name}Result", __base__=BatchItemResult, result=(item_type, ...)
+    )
+    return Annotated[
+        Union[result_model, BatchItemError], PydanticField(discriminator="status")
+    ]
 
 
 def _result_response_model(model_name: str, return_type: Any):
@@ -340,7 +370,8 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     A failed item does not fail the batch: an override may return an Exception
     instance as the result of an item, and an Exception that predict raises for
     an input becomes the result of that input. batch_item_responses turns them
-    into one ErrorResponse per failed item.
+    into one error per failed item. The errors of fails_the_batch, returned or
+    raised, are raised instead and fail the whole batch.
     """
     inputs = list(inputs)
     if overrides_predict_batch(predictor):
@@ -351,6 +382,9 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
                 f"with one result per input: got {_describe(results)} for "
                 f"{len(inputs)} inputs"
             )
+        for result in results:
+            if isinstance(result, Exception) and fails_the_batch(result):
+                raise result
         return results
 
     all_kwargs = [_predict_kwargs(item, type(predictor)) for item in inputs]
@@ -361,25 +395,54 @@ async def _predict_item(predictor: BasePredictor, kwargs: Dict[str, Any]) -> Any
     try:
         return await _call(predictor.predict, **kwargs)
     except Exception as e:
+        if fails_the_batch(e):
+            raise
         return e
+
+
+# Answered by their own exception handlers, as in the single-item handler.
+BATCH_FAILURE_ERRORS = (
+    BadRequestError,
+    PredictorOutOfMemoryError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
+
+
+def fails_the_batch(error: Exception) -> bool:
+    """Whether an item's error fails the whole batch instead of only its item.
+
+    That is one of BATCH_FAILURE_ERRORS, which the single-item handler
+    re-raises for their own handlers, a CUDA out-of-memory error, or a fatal
+    CUDA error confirmed on the CUDA context, as the worker classifies them.
+    """
+    return (
+        isinstance(error, BATCH_FAILURE_ERRORS)
+        or is_cuda_out_of_memory(error)
+        or (is_fatal_gpu_error(error) and cuda_context_faulted())
+    )
 
 
 def batch_item_responses(
     results: List[Any], return_traceback: bool = False, predictor: str = None
-) -> List[Any]:
-    """Map each failed item of a batch to its own ErrorResponse.
+) -> List[Dict[str, Any]]:
+    """Map each item of a batch to its own response item, in the same order.
 
-    An Exception among the results of run_predict_batch becomes an
-    ErrorResponse with its message, and its traceback when return_traceback,
-    as the single-item handler answers; a WorkerPredictionError keeps the
-    predictor's own message and traceback. Every failure is logged. The other
-    results are returned as they are, in the same order.
+    A result becomes ``{"status": "ok", "result": result}``. An Exception
+    among the results of run_predict_batch becomes ``{"status": "error",
+    "error": ErrorResponse}``, with its message, and its traceback when
+    return_traceback, as the single-item handler answers; a
+    WorkerPredictionError keeps the predictor's own message and traceback.
+    Every failure is logged. <Class>BatchResponse validates the list.
     """
     return [
         (
-            _item_error_response(result, return_traceback, predictor)
+            {
+                "status": "error",
+                "error": _item_error_response(result, return_traceback, predictor),
+            }
             if isinstance(result, Exception)
-            else result
+            else {"status": "ok", "result": result}
         )
         for result in results
     ]
@@ -392,7 +455,7 @@ def _item_error_response(
         message, error_traceback = error.message, error.traceback
         predictor = error.predictor
     else:
-        message = str(error)
+        message = _error_message(error)
         error_traceback = "".join(
             traceback.format_exception(type(error), error, error.__traceback__)
         )
@@ -406,6 +469,15 @@ def _item_error_response(
         message=message,
         traceback=error_traceback if return_traceback else None,
     )
+
+
+def _error_message(error: Exception) -> str:
+    """The error's message, or its type name when it is empty or unavailable."""
+    try:
+        message = str(error)
+    except BaseException:
+        return f"{type(error).__name__} (message unavailable)"
+    return message or type(error).__name__
 
 
 async def _call(function: Callable, /, *args: Any, **kwargs: Any) -> Any:

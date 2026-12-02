@@ -16,7 +16,8 @@ class BasePredictor(ABC):
         validated inputs, one per item, and must return a list with one result
         per input, in the same order and of the same length. An item that
         fails may be returned as an Exception instance, its error, without
-        failing the rest of the batch. Its type hints
+        failing the rest of the batch, unless that error fails the whole batch
+        (see cogito.core.utils.fails_the_batch). Its type hints
         drive the batch request and response models, as predict()'s do, e.g.
         ``async def predict_batch(self, inputs: List[Item]) -> List[Result]``.
         """

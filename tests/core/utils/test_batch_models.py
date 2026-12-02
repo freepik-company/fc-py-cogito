@@ -1,11 +1,11 @@
 import typing
 import unittest
-from typing import Annotated, List, Union
+from typing import Annotated, List
 
 from pydantic import BaseModel, Field, ValidationError
 
 from cogito import BasePredictor
-from cogito.api.responses import ErrorResponse, ResultResponse
+from cogito.api.responses import ResultResponse
 from cogito.core.utils import (
     create_batch_request_model,
     get_predictor_batch_return_type,
@@ -18,6 +18,15 @@ class Item(BaseModel):
 
 class Result(BaseModel):
     length: int
+
+
+def ok(*results):
+    """Batch response items for successful results."""
+    return [{"status": "ok", "result": result} for result in results]
+
+
+def results_of(response):
+    return [item.result for item in response.result]
 
 
 class SyncBatch(BasePredictor):
@@ -75,20 +84,18 @@ class TestBatchModels(unittest.TestCase):
                 self.assertTrue(issubclass(response_model, ResultResponse))
                 self.assertEqual(response_model.__name__, f"{name}BatchResponse")
                 annotation = response_model.model_fields["result"].annotation
-                self.assertEqual(annotation, List[Union[Result, ErrorResponse]])
-                self.assertNotIn(
-                    typing.get_origin(annotation),
-                    (typing.Awaitable, typing.Union, typing.Coroutine),
-                )
+                self.assertIs(typing.get_origin(annotation), list)
 
                 response = response_model(
-                    inference_time_seconds=0.1, result=[{"length": 1}]
+                    inference_time_seconds=0.1, result=ok({"length": 1})
                 )
-                self.assertEqual(response.result, [Result(length=1)])
+                self.assertEqual(results_of(response), [Result(length=1)])
                 with self.assertRaises(ValidationError):
-                    response_model(inference_time_seconds=0.1, result=[{"wrong": 1}])
+                    response_model(inference_time_seconds=0.1, result=ok({"wrong": 1}))
                 with self.assertRaises(ValidationError):
-                    response_model(inference_time_seconds=0.1, result={"length": 1})
+                    response_model(
+                        inference_time_seconds=0.1, result=ok({"length": 1})[0]
+                    )
 
     def test_response_model_takes_the_given_name(self):
         response_model = get_predictor_batch_return_type(AsyncBatch(), name="Sdxl")
@@ -147,10 +154,10 @@ class TestBatchModelConstraints(unittest.TestCase):
             with self.subTest(predictor=predictor_class.__name__):
                 response_model = get_predictor_batch_return_type(predictor_class())
 
-                response = response_model(inference_time_seconds=0.1, result=[1, 2])
-                self.assertEqual(response.result, [1, 2])
+                response = response_model(inference_time_seconds=0.1, result=ok(1, 2))
+                self.assertEqual(results_of(response), [1, 2])
                 with self.assertRaises(ValidationError):
-                    response_model(inference_time_seconds=0.1, result=[1, -1])
+                    response_model(inference_time_seconds=0.1, result=ok(1, -1))
 
     def test_request_model_rejects_a_batch_over_max_length(self):
         for predictor_class in (AnnotatedMaxLengthBatch, DefaultMaxLengthBatch):
@@ -197,10 +204,8 @@ class TestBatchModelsNeedAnOverride(unittest.TestCase):
         self.assertEqual(request_model.__name__, "InheritedSyncBatchBatchRequest")
         self.assertEqual(request_model.model_fields["inputs"].annotation, List[Item])
         self.assertEqual(response_model.__name__, "InheritedSyncBatchBatchResponse")
-        self.assertEqual(
-            response_model.model_fields["result"].annotation,
-            List[Union[Result, ErrorResponse]],
-        )
+        response = response_model(inference_time_seconds=0.1, result=ok({"length": 2}))
+        self.assertEqual(results_of(response), [Result(length=2)])
 
 
 if __name__ == "__main__":

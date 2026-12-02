@@ -1,17 +1,28 @@
 import asyncio
 import unittest
-from typing import Annotated, List
+from typing import Annotated, Dict, List, Optional, Sequence, Tuple, Union
+from unittest import mock
 
 from pydantic import BaseModel, Field, ValidationError
 
 from cogito import BasePredictor
-from cogito.api.responses import ErrorResponse
-from cogito.core.exceptions import WorkerPredictionError
+from cogito.api.responses import BatchItemError, ErrorResponse
+from cogito.core.exceptions import (
+    BadRequestError,
+    PredictorOutOfMemoryError,
+    WorkerPredictionError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
 from cogito.core.utils import (
     batch_item_responses,
+    fails_the_batch,
     get_predictor_batch_return_type,
     run_predict_batch,
 )
+
+CUDA_OOM = "CUDA out of memory. Tried to allocate 2.00 GiB"
+CUDA_FAULT = "CUDA error: an illegal memory access was encountered"
 
 
 class Item(BaseModel):
@@ -22,13 +33,22 @@ class Result(BaseModel):
     length: int
 
 
-class SyncErrorBatch(BasePredictor):
+class Defaulted(BaseModel):
+    """A result whose fields all have defaults, one named like ErrorResponse's."""
+
+    message: str = "ok"
+    score: float = 0.0
+
+
+class PredictOnly(BasePredictor):
     async def setup(self):
         pass
 
     def predict(self, text: str) -> Result:
         return Result(length=len(text))
 
+
+class SyncErrorBatch(PredictOnly):
     def predict_batch(self, inputs: List[Item]) -> List[Result]:
         return [
             ValueError(f"bad {item.text}") if item.text == "bad" else Result(length=1)
@@ -41,20 +61,61 @@ class AsyncErrorBatch(SyncErrorBatch):
         return SyncErrorBatch.predict_batch(self, inputs)
 
 
-class CappedBatch(SyncErrorBatch):
-    def predict_batch(
-        self, inputs: List[Item]
-    ) -> Annotated[List[Result], Field(max_length=2)]:
-        return []
+class ReturnsError(PredictOnly):
+    """An override that returns the error it was built with for its 2nd item."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        return [Result(length=1), self.error, Result(length=1)]
 
 
-class AnyBatch(SyncErrorBatch):
-    def predict_batch(self, inputs: List[Item]):
-        return []
+class RaisesError(PredictOnly):
+    """A predict that raises the error it was built with for "boom"."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+        self.calls = []
+
+    def predict(self, text: str) -> Result:
+        self.calls.append(text)
+        if text == "boom":
+            raise self.error
+        return Result(length=len(text))
 
 
-class CannotRaise(Exception):
-    """An exception never raised, so it has no traceback."""
+class AsyncRaisesError(RaisesError):
+    async def predict(self, text: str) -> Result:
+        return RaisesError.predict(self, text)
+
+
+def batch_failures():
+    return [
+        BadRequestError("bad input"),
+        PredictorOutOfMemoryError("P", None, "out of memory"),
+        WorkerTimeoutError("P", 1.0),
+        WorkerUnavailableError("P", "down"),
+        RuntimeError(CUDA_OOM),
+        RuntimeError(CUDA_FAULT),
+    ]
+
+
+def batch_hint(hint):
+    class Hinted(PredictOnly):
+        def predict_batch(self, inputs: List[Item]) -> hint:
+            return []
+
+    return Hinted()
+
+
+class EmptyMessage(Exception):
+    pass
+
+
+class BrokenStr(Exception):
+    def __str__(self):
+        raise RuntimeError("no str")
 
 
 def run(predictor, inputs):
@@ -68,40 +129,118 @@ def raised(error: Exception) -> Exception:
         return e
 
 
+def ok(*results):
+    return [{"status": "ok", "result": result} for result in results]
+
+
+def failed(message):
+    return {"status": "error", "error": {"message": message}}
+
+
+ITEMS = [Item(text="a"), Item(text="bad"), Item(text="c")]
+
+
 class TestOverrideReturnsItemErrors(unittest.TestCase):
     def test_an_exception_returned_for_an_item_keeps_the_others(self):
         for predictor_class in (SyncErrorBatch, AsyncErrorBatch):
             with self.subTest(predictor=predictor_class.__name__):
-                inputs = [Item(text="a"), Item(text="bad"), Item(text="c")]
-
-                results = run(predictor_class(), inputs)
+                results = run(predictor_class(), ITEMS)
 
                 self.assertEqual(results[0], Result(length=1))
                 self.assertIsInstance(results[1], ValueError)
                 self.assertEqual(results[2], Result(length=1))
 
     def test_failed_items_map_to_individual_error_responses(self):
-        inputs = [Item(text="a"), Item(text="bad")]
-
-        responses = batch_item_responses(run(SyncErrorBatch(), inputs))
+        with self.assertLogs(level="ERROR"):
+            items = batch_item_responses(run(SyncErrorBatch(), ITEMS))
 
         self.assertEqual(
-            responses, [Result(length=1), ErrorResponse(message="bad bad")]
+            items,
+            [
+                {"status": "ok", "result": Result(length=1)},
+                {"status": "error", "error": ErrorResponse(message="bad bad")},
+                {"status": "ok", "result": Result(length=1)},
+            ],
+        )
+
+    def test_the_items_validate_against_the_batch_response_model(self):
+        model = get_predictor_batch_return_type(SyncErrorBatch())
+        with self.assertLogs(level="ERROR"):
+            items = batch_item_responses(run(SyncErrorBatch(), ITEMS))
+
+        response = model(inference_time_seconds=0.1, result=items)
+
+        self.assertEqual(response.result[0].result, Result(length=1))
+        self.assertEqual(
+            response.result[1], BatchItemError(error=ErrorResponse(message="bad bad"))
         )
 
 
+class TestBatchFailures(unittest.TestCase):
+    """Systemic errors fail the whole batch, returned or raised."""
+
+    def test_classification(self):
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            for error in batch_failures():
+                with self.subTest(error=repr(error)):
+                    self.assertTrue(fails_the_batch(error))
+            self.assertFalse(fails_the_batch(ValueError("item")))
+
+    def test_a_fatal_cuda_message_without_a_faulted_context_is_an_item_error(self):
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=False):
+            self.assertFalse(fails_the_batch(RuntimeError(CUDA_FAULT)))
+
+    def test_returned_by_an_override_it_is_raised(self):
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            for error in batch_failures():
+                with self.subTest(error=repr(error)):
+                    with self.assertRaises(type(error)) as raised_error:
+                        run(ReturnsError(error), ITEMS)
+                    self.assertIs(raised_error.exception, error)
+
+    def test_raised_by_predict_it_stops_the_batch(self):
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            for predictor_class in (RaisesError, AsyncRaisesError):
+                for error in batch_failures():
+                    with self.subTest(predictor=predictor_class.__name__, error=error):
+                        predictor = predictor_class(error)
+                        inputs = [{"text": "a"}, {"text": "boom"}, {"text": "c"}]
+
+                        with self.assertRaises(type(error)):
+                            run(predictor, inputs)
+                        self.assertEqual(predictor.calls, ["a", "boom"])
+
+    def test_raised_item_errors_do_not_stop_the_batch(self):
+        for predictor_class in (RaisesError, AsyncRaisesError):
+            with self.subTest(predictor=predictor_class.__name__):
+                predictor = predictor_class(ValueError("item"))
+
+                results = run(
+                    predictor, [{"text": "a"}, {"text": "boom"}, {"text": "c"}]
+                )
+
+                self.assertIsInstance(results[1], ValueError)
+                self.assertEqual(predictor.calls, ["a", "boom", "c"])
+
+    def test_base_exceptions_are_never_caught(self):
+        predictor = RaisesError(KeyboardInterrupt())
+
+        with self.assertRaises(KeyboardInterrupt):
+            run(predictor, [{"text": "boom"}, {"text": "a"}])
+
+
 class TestBatchItemResponses(unittest.TestCase):
-    def test_results_pass_through_in_order(self):
+    def test_results_are_wrapped_in_order(self):
         results = [Result(length=1), {"a": 1}, None]
 
-        self.assertEqual(batch_item_responses(results), results)
+        self.assertEqual(batch_item_responses(results), ok(*results))
 
     def test_traceback_only_when_requested(self):
         error = raised(ValueError("boom"))
 
         with self.assertLogs(level="ERROR"):
             hidden, shown = (
-                batch_item_responses([error], return_traceback=flag)[0]
+                batch_item_responses([error], return_traceback=flag)[0]["error"]
                 for flag in (False, True)
             )
 
@@ -112,21 +251,33 @@ class TestBatchItemResponses(unittest.TestCase):
 
     def test_returned_exception_without_traceback(self):
         with self.assertLogs(level="ERROR"):
-            (response,) = batch_item_responses(
-                [CannotRaise("never raised")], return_traceback=True
+            (item,) = batch_item_responses(
+                [EmptyMessage("never raised")], return_traceback=True
             )
 
-        self.assertEqual(response.message, "never raised")
-        self.assertIn("CannotRaise: never raised", response.traceback)
+        self.assertEqual(item["error"].message, "never raised")
+        self.assertIn("EmptyMessage: never raised", item["error"].traceback)
+
+    def test_empty_message_falls_back_to_the_type_name(self):
+        with self.assertLogs(level="ERROR"):
+            (item,) = batch_item_responses([EmptyMessage()])
+
+        self.assertEqual(item["error"].message, "EmptyMessage")
+
+    def test_message_that_cannot_be_read_falls_back_to_the_type_name(self):
+        with self.assertLogs(level="ERROR"):
+            (item,) = batch_item_responses([BrokenStr()])
+
+        self.assertEqual(item["error"].message, "BrokenStr (message unavailable)")
 
     def test_worker_prediction_error_keeps_its_message_and_traceback(self):
         error = WorkerPredictionError("Remote", "worker boom", "Traceback: remote")
 
         with self.assertLogs(level="ERROR") as logs:
-            (response,) = batch_item_responses([error], return_traceback=True)
+            (item,) = batch_item_responses([error], return_traceback=True)
 
         self.assertEqual(
-            response,
+            item["error"],
             ErrorResponse(message="worker boom", traceback="Traceback: remote"),
         )
         self.assertEqual(logs.records[0].predictor, "Remote")
@@ -145,42 +296,96 @@ class TestBatchItemResponses(unittest.TestCase):
         )
 
 
-class TestBatchResponseAcceptsItemErrors(unittest.TestCase):
-    def test_mixed_list_validates(self):
-        model = get_predictor_batch_return_type(SyncErrorBatch())
+class TestBatchResponseItems(unittest.TestCase):
+    def test_an_error_is_never_taken_for_a_result(self):
+        model = get_predictor_batch_return_type(batch_hint(List[Defaulted]))
 
         response = model(
             inference_time_seconds=0.1,
-            result=[Result(length=1), ErrorResponse(message="bad")],
+            result=[failed("bad"), *ok({"message": "fine"}), *ok({})],
         )
 
-        self.assertEqual(response.result[1], ErrorResponse(message="bad"))
-        self.assertEqual(response.result[0], Result(length=1))
+        self.assertEqual(
+            response.result[0], BatchItemError(error=ErrorResponse(message="bad"))
+        )
+        self.assertEqual(response.result[1].result, Defaulted(message="fine"))
+        self.assertEqual(response.result[2].result, Defaulted())
 
-    def test_items_are_still_validated(self):
+    def test_an_item_without_its_status_is_rejected(self):
+        model = get_predictor_batch_return_type(batch_hint(List[Defaulted]))
+
+        for item in ({"message": "bad"}, {"result": {}}, {"error": {"message": "x"}}):
+            with self.subTest(item=item):
+                with self.assertRaises(ValidationError):
+                    model(inference_time_seconds=0.1, result=[item])
+
+    def test_results_are_still_validated(self):
         model = get_predictor_batch_return_type(SyncErrorBatch())
 
         with self.assertRaises(ValidationError):
-            model(inference_time_seconds=0.1, result=["not a result"])
+            model(inference_time_seconds=0.1, result=ok("not a result"))
+
+    def test_supported_hints(self):
+        hints = {
+            "List": List[Result],
+            "list": list[Result],
+            "Sequence": Sequence[Result],
+            "Tuple": Tuple[Result, ...],
+            "Optional": Optional[List[Result]],
+            "Optional |": List[Result] | None,
+        }
+        for label, hint in hints.items():
+            with self.subTest(hint=label):
+                model = get_predictor_batch_return_type(batch_hint(hint))
+
+                response = model(
+                    inference_time_seconds=0.1,
+                    result=[*ok({"length": 1}), failed("bad")],
+                )
+
+                self.assertEqual(response.result[0].result, Result(length=1))
+                self.assertEqual(response.result[1].error.message, "bad")
+                with self.assertRaises(ValidationError):
+                    model(inference_time_seconds=0.1, result=ok({"wrong": 1}))
+
+    def test_optional_list_accepts_none(self):
+        model = get_predictor_batch_return_type(batch_hint(Optional[List[Result]]))
+
+        self.assertIsNone(model(inference_time_seconds=0.1, result=None).result)
 
     def test_annotated_constraints_are_kept(self):
-        model = get_predictor_batch_return_type(CappedBatch())
-        errors = [ErrorResponse(message="bad")]
+        hint = Annotated[List[Annotated[int, Field(gt=0)]], Field(max_length=2)]
+        model = get_predictor_batch_return_type(batch_hint(hint))
 
-        self.assertEqual(
-            model(inference_time_seconds=0.1, result=errors * 2).result, errors * 2
-        )
-        with self.assertRaises(ValidationError):
-            model(inference_time_seconds=0.1, result=errors * 3)
+        response = model(inference_time_seconds=0.1, result=[*ok(1), failed("x")])
+        self.assertEqual(response.result[0].result, 1)
+        for result in ([*ok(1, 2), failed("x")], ok(-1)):
+            with self.subTest(result=result):
+                with self.assertRaises(ValidationError):
+                    model(inference_time_seconds=0.1, result=result)
 
-    def test_unannotated_override_accepts_errors(self):
-        model = get_predictor_batch_return_type(AnyBatch())
+    def test_an_unannotated_override_accepts_any_result(self):
+        class Unannotated(PredictOnly):
+            def predict_batch(self, inputs: List[Item]):
+                return []
 
-        response = model(
-            inference_time_seconds=0.1, result=[ErrorResponse(message="x")]
-        )
+        model = get_predictor_batch_return_type(Unannotated())
 
-        self.assertEqual(response.result, [ErrorResponse(message="x")])
+        response = model(inference_time_seconds=0.1, result=[*ok("x"), failed("y")])
+        self.assertEqual(response.result[0].result, "x")
+
+    def test_other_hints_raise_a_clear_error(self):
+        hints = {
+            "item": Result,
+            "dict": Dict[str, Result],
+            "fixed tuple": Tuple[Result, Result],
+            "union": Union[List[Result], int],
+            "optional item": Optional[Result],
+        }
+        for label, hint in hints.items():
+            with self.subTest(hint=label):
+                with self.assertRaisesRegex(TypeError, "must be annotated to return"):
+                    get_predictor_batch_return_type(batch_hint(hint))
 
 
 if __name__ == "__main__":
