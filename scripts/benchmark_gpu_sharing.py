@@ -475,7 +475,7 @@ class Server:
         if not _wait_group_gone(self.process, timeout):
             try:
                 os.killpg(self.process.pid, signal.SIGKILL)
-            except ProcessLookupError:
+            except (ProcessLookupError, PermissionError):
                 pass
             _wait_group_gone(self.process, timeout)
         self.log.close()
@@ -488,7 +488,9 @@ def _wait_group_gone(process, timeout):
         process.poll()
         try:
             os.killpg(process.pid, 0)
-        except ProcessLookupError:
+        except (ProcessLookupError, PermissionError):
+            # PermissionError: macOS answers EPERM for a group left with zombies
+            # only, which no longer hold the GPU.
             return True
         time.sleep(0.2)
     return False
@@ -564,13 +566,13 @@ def _load(port, names, concurrency, duration, on_response=None):
                     # A 200 whose body is not the predictor's result.
                     status = None
                 if status == 200:
-                    # A success that ends after the deadline is not counted: the
-                    # throughput is over exactly duration seconds. A late failure
-                    # still is.
+                    # A success that ends after the deadline is left out of the
+                    # latency and throughput, measured over exactly duration
+                    # seconds; its memory peak, and any late failure, still count.
                     if not late:
                         entry["latencies"].append(latency)
-                        if peak is not None:
-                            entry["peak"] = max(entry["peak"] or 0, peak)
+                    if peak is not None:
+                        entry["peak"] = max(entry["peak"] or 0, peak)
                 else:
                     entry["errors"] += 1
                     detail = body.get("detail", "") if isinstance(body, dict) else ""

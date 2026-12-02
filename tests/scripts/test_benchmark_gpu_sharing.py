@@ -423,3 +423,27 @@ def test_run_scenario_stops_on_an_unreadable_first_resources(script, monkeypatch
     with pytest.raises(RuntimeError, match="does not report the worker"):
         script.run_scenario(script.SCENARIOS["shared-2"], args)
     assert _FakeServer.stopped
+
+
+def test_compare_and_table_skip_a_scenario_with_no_runs(script):
+    # Every run of dedicated-a failed, so main() leaves it out of the scenarios.
+    report = _report(True)
+    del report["scenarios"]["dedicated-a"]
+
+    assert script.compare(report["scenarios"]) == {}
+    table = script.render_table([report])
+    assert "| shared-2 | a |" in table
+    assert "| - | - |" in table
+
+
+def test_load_keeps_the_memory_peak_of_a_late_success(script, monkeypatch):
+    def slow_request(port, method, path, body=None, timeout=300):
+        time.sleep(0.25)
+        return 200, {"result": {"peak_reserved_mb": 99}}
+
+    monkeypatch.setattr(script, "_request", slow_request)
+
+    loaded = script._load(0, ["a"], concurrency=1, duration=0.2)
+
+    assert loaded["a"]["latencies"] == []
+    assert loaded["a"]["peak"] == 99
