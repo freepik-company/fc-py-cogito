@@ -386,15 +386,17 @@ def test_load_joins_its_clients_when_on_response_raises(script, monkeypatch):
     def on_response():
         raise TypeError("boom")
 
+    existing = set(threading.enumerate())
     start = time.monotonic()
     with pytest.raises(TypeError):
         script._load(0, ["a"], concurrency=2, duration=30, on_response=on_response)
     # The clients stop at once, not at the 30 s deadline.
     assert time.monotonic() - start < 5
+    # Only the threads _load started: other tests' threads are not its own.
     assert not [
         thread
         for thread in threading.enumerate()
-        if thread.name != "MainThread" and thread.is_alive() and not thread.daemon
+        if thread not in existing and thread.is_alive()
     ]
 
 
