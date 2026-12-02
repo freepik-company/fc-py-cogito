@@ -45,7 +45,10 @@ class Batcher:
 
     Whatever it raises, a cancellation, SystemExit or KeyboardInterrupt included,
     fails that batch only: each of its callers gets a BatchError chained to it,
-    and the next batch runs as usual.
+    and the next batch runs as usual. A SystemExit or KeyboardInterrupt raised on
+    the event loop's thread (not in the worker thread of a blocking callable) may
+    be a real Ctrl+C or exit: it fails the batch and the queue, then stops the
+    loop.
 
     It does not depend on FastAPI. It runs on the event loop submit() is awaited
     on, in-process or inside a worker. Once that loop is closed, or its consumer
@@ -88,33 +91,37 @@ class Batcher:
         self._queue.put_nowait((item, future, loop.time()))
         return await future
 
-    async def aclose(self, drain: bool = True) -> None:
+    async def aclose(self, drain: bool = True, timeout: Optional[float] = None) -> None:
         """
         Stop the batcher; later submissions raise RuntimeError.
 
         With drain, the running batch and the queued submissions are dispatched
-        first. Without it, they raise RuntimeError at once, although a blocking
+        first, for up to timeout seconds if given. Without it, or once the
+        timeout expires, they raise RuntimeError at once, although a blocking
         predict_batch already running in its thread still runs to the end.
         """
+        if self._is_running() and self._loop is not asyncio.get_running_loop():
+            raise RuntimeError("The batcher runs on another event loop")
         self._closed = True
         if not self._is_running():
             return
-        if self._loop is not asyncio.get_running_loop():
-            raise RuntimeError("The batcher runs on another event loop")
         if drain:
             self._queue.put_nowait(_STOP)
-        else:
+            # wait() does not raise what the consumer raised: _log_stop logs it.
+            await asyncio.wait({self._consumer}, timeout=timeout)
+        if not self._consumer.done():
             self._consumer.cancel()
-        # wait() does not raise what the consumer raised: _log_stop logs it.
-        await asyncio.wait({self._consumer})
+            await asyncio.wait({self._consumer})
         # A consumer cancelled before its first step never ran its finally.
         self._fail_pending([], None)
 
     async def __aenter__(self) -> "Batcher":
         return self
 
-    async def __aexit__(self, *exc_info: Any) -> None:
-        await self.aclose()
+    async def __aexit__(self, exc_type: Any, *exc_info: Any) -> None:
+        # A body that failed or was cancelled, e.g. on shutdown, does not wait
+        # for the queued work.
+        await self.aclose(drain=exc_type is None)
 
     def _is_running(self) -> bool:
         return (
@@ -139,6 +146,9 @@ class Batcher:
                 entry = await self._queue.get()
                 if entry is _STOP:
                     return
+                if entry[1].done():
+                    # Its caller was cancelled while it was queued.
+                    continue
                 batch = [entry]
                 stop = await self._fill(batch)
                 batch = [entry for entry in batch if not entry[1].done()]
@@ -180,14 +190,38 @@ class Batcher:
                 remaining = deadline - loop.time()
                 if remaining <= 0:
                     return False
-                try:
-                    entry = await asyncio.wait_for(self._queue.get(), remaining)
-                except asyncio.TimeoutError:
+                entry = await self._get(remaining)
+                if entry is None:
                     return False
             if entry is _STOP:
                 return True
-            batch.append(entry)
+            if not entry[1].done():
+                # A caller cancelled while queued takes no slot in the batch.
+                batch.append(entry)
         return False
+
+    async def _get(self, timeout: float) -> Optional[Any]:
+        """
+        The next queued entry, or None after timeout.
+
+        Not wait_for(): before Python 3.12 it returns the item instead of raising
+        when it is cancelled just after the get finished, and the cancellation
+        that aclose() sent would be lost.
+        """
+        getter = asyncio.ensure_future(self._queue.get())
+        try:
+            await asyncio.wait({getter}, timeout=timeout)
+        except asyncio.CancelledError:
+            getter.cancel()
+            if getter.done() and not getter.cancelled():
+                # Already taken off the queue: give it back for the cleanup.
+                self._queue.put_nowait(getter.result())
+            raise
+        if getter.done():
+            return getter.result()
+        # A cancelled get leaves its item on the queue.
+        getter.cancel()
+        return None
 
     async def _dispatch(self, batch: List[_Entry]) -> None:
         items = [item for item, _, _ in batch]
@@ -200,7 +234,7 @@ class Batcher:
         except asyncio.CancelledError:
             call.cancel()
             raise
-        failed, value = call.result()
+        failed, value, in_thread = call.result()
         if not failed:
             for (_, future, _), result in zip(batch, value):
                 if not future.done():
@@ -215,18 +249,27 @@ class Batcher:
                 error = BatchError(f"predict_batch raised {type(value).__name__}")
                 error.__cause__ = value
                 future.set_exception(error)
+        if isinstance(value, (SystemExit, KeyboardInterrupt)) and not in_thread:
+            # Raised on the loop's thread, it may be a real Ctrl+C or exit rather
+            # than the callable's: once its callers know, let it stop the loop.
+            raise value
 
-    async def _call(self, items: List[Any]) -> Tuple[bool, Any]:
+    async def _call(self, items: List[Any]) -> Tuple[bool, Any, bool]:
         """
-        Run the callable, returning what it raised instead of raising it.
+        Run the callable: (failed, its results or what it raised, whether it
+        raised in the worker thread of a blocking callable).
 
-        A SystemExit or KeyboardInterrupt escaping a task stops the event loop.
+        It returns what the callable raised instead of raising it: a SystemExit
+        or KeyboardInterrupt escaping a task stops the event loop.
         """
         try:
             if self._is_async:
                 results = await self._predict_batch(items)
             else:
-                results = await asyncio.to_thread(self._predict_batch, items)
+                try:
+                    results = await asyncio.to_thread(self._predict_batch, items)
+                except (SystemExit, KeyboardInterrupt) as e:
+                    return True, e, True
             if inspect.isawaitable(results):
                 results = await results
             if len(results) != len(items):
@@ -234,9 +277,9 @@ class Batcher:
                     f"predict_batch returned {len(results)} results "
                     f"for {len(items)} inputs"
                 )
-            return False, results
+            return False, results, False
         except BaseException as e:
-            return True, e
+            return True, e, False
 
 
 def _log_stop(consumer: asyncio.Task) -> None:

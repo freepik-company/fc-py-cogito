@@ -208,10 +208,8 @@ def test_a_caller_cancelled_during_the_batch_does_not_affect_the_others():
     assert asyncio.run(main()) == (True, 2, [3, 4])
 
 
-@pytest.mark.parametrize(
-    "error", [asyncio.CancelledError, SystemExit, KeyboardInterrupt]
-)
-def test_a_base_exception_fails_its_batch_only(error):
+def test_a_cancelled_error_from_the_callable_fails_its_batch_only():
+    error = asyncio.CancelledError
     calls = []
 
     async def predict_batch(inputs):
@@ -239,13 +237,14 @@ def test_a_base_exception_fails_its_batch_only(error):
     assert after == [3, 4]
 
 
-def test_a_sync_callable_raising_system_exit_fails_its_batch_only():
+@pytest.mark.parametrize("error", [SystemExit, KeyboardInterrupt])
+def test_an_exit_in_the_thread_of_a_sync_callable_fails_its_batch_only(error):
     calls = []
 
     def predict_batch(inputs):
         calls.append(list(inputs))
         if len(calls) == 1:
-            raise SystemExit(1)
+            raise error()
         return inputs
 
     async def main():
@@ -254,10 +253,134 @@ def test_a_sync_callable_raising_system_exit_fails_its_batch_only():
         ) as batcher:
             with pytest.raises(BatchError) as raised:
                 await asyncio.wait_for(batcher.submit(1), TIMEOUT)
-            assert isinstance(raised.value.__cause__, SystemExit)
+            assert isinstance(raised.value.__cause__, error)
             return await _submit_all(batcher, [2])
 
     assert asyncio.run(main()) == [2]
+
+
+@pytest.mark.parametrize("error", [SystemExit, KeyboardInterrupt])
+def test_an_exit_on_the_event_loop_fails_the_callers_and_stops_the_loop(error):
+    callers = []
+
+    async def predict_batch(inputs):
+        raise error()
+
+    async def main():
+        batcher = Batcher(predict_batch, max_batch_size=1, max_wait_ms=600_000)
+        callers.extend(asyncio.ensure_future(batcher.submit(i)) for i in (1, 2))
+        await asyncio.sleep(600)
+
+    loop = asyncio.new_event_loop()
+    try:
+        with pytest.raises(error):
+            loop.run_until_complete(main())
+        # The callers know before the loop stops: running it again finishes them.
+        loop.run_until_complete(asyncio.wait(callers, timeout=TIMEOUT))
+        errors = [caller.exception() for caller in callers]
+        assert isinstance(errors[0], BatchError)
+        assert isinstance(errors[1], RuntimeError)
+    finally:
+        loop.close()
+
+
+def test_a_cancellation_right_after_a_get_finished_is_not_lost():
+    # Before Python 3.12, wait_for() returned the item and dropped this
+    # cancellation, so aclose() hung. Every interleaving is tried: asyncio runs
+    # them deterministically.
+    async def predict_batch(inputs):
+        return inputs
+
+    async def main(steps):
+        batcher = Batcher(predict_batch, max_batch_size=3, max_wait_ms=600_000)
+        first = asyncio.ensure_future(batcher.submit(1))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        second = asyncio.ensure_future(batcher.submit(2))
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        await asyncio.wait_for(batcher.aclose(drain=False), TIMEOUT)
+        for caller in (first, second):
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(caller, TIMEOUT)
+
+    for steps in range(8):
+        asyncio.run(main(steps))
+
+
+def test_callers_cancelled_while_queued_take_no_slot():
+    predictor = FakeAsyncPredictor()
+
+    async def main():
+        release = asyncio.Event()
+
+        async def predict_batch(inputs):
+            await release.wait()
+            return await predictor.predict_batch(inputs)
+
+        async with Batcher(
+            predict_batch, max_batch_size=3, max_wait_ms=600_000
+        ) as batcher:
+            running = [asyncio.ensure_future(batcher.submit(i)) for i in (1, 2, 3)]
+            await asyncio.sleep(0.01)
+            queued = [asyncio.ensure_future(batcher.submit(i)) for i in (4, 5, 6, 7, 8)]
+            await asyncio.sleep(0)
+            for caller in queued[:2]:
+                caller.cancel()
+            release.set()
+            return await asyncio.wait_for(
+                asyncio.gather(*running, *queued[2:]), TIMEOUT
+            )
+
+    assert asyncio.run(main()) == [2, 4, 6, 12, 14, 16]
+    # A full batch of live callers, not [6] then [7, 8].
+    assert predictor.batches == [[1, 2, 3], [6, 7, 8]]
+
+
+def test_aclose_timeout_stops_a_drain_that_takes_too_long():
+    async def main():
+        async def predict_batch(inputs):
+            await asyncio.Event().wait()
+
+        batcher = Batcher(predict_batch, max_batch_size=1, max_wait_ms=600_000)
+        running = asyncio.ensure_future(batcher.submit(1))
+        await asyncio.sleep(0.01)
+        await asyncio.wait_for(batcher.aclose(timeout=0.01), TIMEOUT)
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(running, TIMEOUT)
+
+    asyncio.run(main())
+
+
+def test_async_with_does_not_drain_when_its_body_fails():
+    async def main():
+        async def predict_batch(inputs):
+            await asyncio.Event().wait()
+
+        with pytest.raises(KeyError):
+            async with Batcher(
+                predict_batch, max_batch_size=1, max_wait_ms=600_000
+            ) as batcher:
+                pending = asyncio.ensure_future(batcher.submit(1))
+                await asyncio.sleep(0.01)
+                raise KeyError("body")
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(pending, TIMEOUT)
+
+    asyncio.run(main())
+
+
+def test_aclose_from_another_loop_leaves_the_batcher_open():
+    batcher = Batcher(lambda inputs: inputs, max_batch_size=1, max_wait_ms=0)
+    owner = asyncio.new_event_loop()
+    try:
+        assert owner.run_until_complete(batcher.submit(1)) == 1
+        with pytest.raises(RuntimeError, match="another event loop"):
+            asyncio.run(batcher.aclose())
+        assert owner.run_until_complete(batcher.submit(2)) == 2
+        owner.run_until_complete(batcher.aclose())
+    finally:
+        owner.close()
 
 
 def test_an_object_with_async_call_runs_on_the_event_loop():
