@@ -114,7 +114,7 @@ class Predictor(BasePredictor):
 
 Save this file in your project directory according to the path specified in your `cogito.yaml` file.
 
-A predictor may also implement the optional `predict_batch`, as `def` or `async def`. It receives a list of validated inputs and returns a list with one result per input. Returning the results in the same order as the inputs is the predictor's responsibility: Cogito does not reorder or check them. Its type hints, `Annotated` constraints and `Field(...)` defaults included, drive the batch request and response models, as `predict`'s do. No endpoint serves `predict_batch` yet: implementing it has no effect on the HTTP API for now.
+A predictor may also implement the optional `predict_batch`, as `def` or `async def`. It receives a list of validated inputs and returns a list with one result per input. Returning the results in the same order as the inputs is the predictor's responsibility: Cogito does not reorder them, but a result list of the wrong length raises an error that names both lengths. An item that fails does not fail the batch: `predict_batch` may return an `Exception` instance as the result of that item, and without `predict_batch` an exception raised by `predict` for an input becomes that input's result. Each failed item maps to its own error response (`message`, plus `traceback` when `server.return_traceback_on_response` is on), and the batch response model accepts it in place of a result. Its type hints, `Annotated` constraints and `Field(...)` defaults included, drive the batch request and response models, as `predict`'s do. No endpoint serves `predict_batch` yet: implementing it has no effect on the HTTP API for now.
 
 ```python
 class Item(BaseModel):

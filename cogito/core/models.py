@@ -14,7 +14,9 @@ class BasePredictor(ABC):
 
         Override it as ``def`` or ``async def``. It receives a list of
         validated inputs, one per item, and must return a list with one result
-        per input, in the same order and of the same length. Its type hints
+        per input, in the same order and of the same length. An item that
+        fails may be returned as an Exception instance, its error, without
+        failing the rest of the batch. Its type hints
         drive the batch request and response models, as predict()'s do, e.g.
         ``async def predict_batch(self, inputs: List[Item]) -> List[Result]``.
         """

@@ -1,11 +1,11 @@
 import typing
 import unittest
-from typing import Annotated, List
+from typing import Annotated, List, Union
 
 from pydantic import BaseModel, Field, ValidationError
 
 from cogito import BasePredictor
-from cogito.api.responses import ResultResponse
+from cogito.api.responses import ErrorResponse, ResultResponse
 from cogito.core.utils import (
     create_batch_request_model,
     get_predictor_batch_return_type,
@@ -75,7 +75,7 @@ class TestBatchModels(unittest.TestCase):
                 self.assertTrue(issubclass(response_model, ResultResponse))
                 self.assertEqual(response_model.__name__, f"{name}BatchResponse")
                 annotation = response_model.model_fields["result"].annotation
-                self.assertEqual(annotation, List[Result])
+                self.assertEqual(annotation, List[Union[Result, ErrorResponse]])
                 self.assertNotIn(
                     typing.get_origin(annotation),
                     (typing.Awaitable, typing.Union, typing.Coroutine),
@@ -197,7 +197,10 @@ class TestBatchModelsNeedAnOverride(unittest.TestCase):
         self.assertEqual(request_model.__name__, "InheritedSyncBatchBatchRequest")
         self.assertEqual(request_model.model_fields["inputs"].annotation, List[Item])
         self.assertEqual(response_model.__name__, "InheritedSyncBatchBatchResponse")
-        self.assertEqual(response_model.model_fields["result"].annotation, List[Result])
+        self.assertEqual(
+            response_model.model_fields["result"].annotation,
+            List[Union[Result, ErrorResponse]],
+        )
 
 
 if __name__ == "__main__":

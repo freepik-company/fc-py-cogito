@@ -181,9 +181,16 @@ class TestFallbackToPredict(unittest.TestCase):
         self.assertEqual(run(predictor, []), [])
         self.assertEqual(predictor.predict_calls, [])
 
-    def test_predict_error_propagates(self):
-        with self.assertRaisesRegex(ValueError, "boom"):
-            run(FailingPredict(), [{"text": "a"}, {"text": "boom"}])
+    def test_predict_error_becomes_the_result_of_its_item(self):
+        predictor = FailingPredict()
+
+        results = run(predictor, [{"text": "a"}, {"text": "boom"}, {"text": "cd"}])
+
+        self.assertEqual(results[0], Result(length=1))
+        self.assertIsInstance(results[1], ValueError)
+        self.assertEqual(str(results[1]), "boom")
+        self.assertEqual(results[2], Result(length=2))
+        self.assertEqual(predictor.predict_calls, ["a", "cd"])
 
 
 class TestPredictBatchOverride(unittest.TestCase):

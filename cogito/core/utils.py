@@ -10,7 +10,19 @@ import time
 import traceback
 import types
 from inspect import Parameter, signature
-from typing import Any, Callable, Dict, Iterator, List, Optional, Union, get_type_hints
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    Dict,
+    Iterator,
+    List,
+    Optional,
+    Union,
+    get_args,
+    get_origin,
+    get_type_hints,
+)
 
 try:
     # Pydantic v2
@@ -93,18 +105,33 @@ def get_predictor_batch_return_type(
     """Response model of the predictor's predict_batch override.
 
     The result is typed with the return hint of the concrete override, so an
-    ``async def predict_batch(...) -> List[R]`` validates ``List[R]``. The model
-    is named after name, the predictor's class name by default.
+    ``async def predict_batch(...) -> List[R]`` validates ``List[R]``. Each item
+    may also be an ErrorResponse, the error of an item that failed: a
+    ``List[R]`` hint becomes ``List[Union[R, ErrorResponse]]``, Annotated
+    metadata kept. The model is named after name, the predictor's class name by
+    default.
     """
     predict_batch = type(predictor).predict_batch
     _check_predict_batch_override(predict_batch)
     return_type = get_type_hints(predict_batch, include_extras=True).get(
         "return", List[Any]
     )
+    return_type = _with_item_errors(return_type)
 
     return _result_response_model(
         f"{name or predictor.__class__.__name__}BatchResponse", return_type
     )
+
+
+def _with_item_errors(return_type: Any) -> Any:
+    """Widen the item type of a list hint to Union[item, ErrorResponse]."""
+    if get_origin(return_type) is Annotated:
+        inner, *metadata = get_args(return_type)
+        return Annotated[(_with_item_errors(inner), *metadata)]
+    if get_origin(return_type) in (list, List):
+        (item_type,) = get_args(return_type) or (Any,)
+        return List[Union[item_type, ErrorResponse]]
+    return return_type
 
 
 def _result_response_model(model_name: str, return_type: Any):
@@ -309,6 +336,11 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     validated before predict runs on any of them. A def predict
     or override runs in a worker thread, so it does not block the event loop;
     whatever it returns that is awaitable is awaited.
+
+    A failed item does not fail the batch: an override may return an Exception
+    instance as the result of an item, and an Exception that predict raises for
+    an input becomes the result of that input. batch_item_responses turns them
+    into one ErrorResponse per failed item.
     """
     inputs = list(inputs)
     if overrides_predict_batch(predictor):
@@ -322,7 +354,58 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
         return results
 
     all_kwargs = [_predict_kwargs(item, type(predictor)) for item in inputs]
-    return [await _call(predictor.predict, **kwargs) for kwargs in all_kwargs]
+    return [await _predict_item(predictor, kwargs) for kwargs in all_kwargs]
+
+
+async def _predict_item(predictor: BasePredictor, kwargs: Dict[str, Any]) -> Any:
+    try:
+        return await _call(predictor.predict, **kwargs)
+    except Exception as e:
+        return e
+
+
+def batch_item_responses(
+    results: List[Any], return_traceback: bool = False, predictor: str = None
+) -> List[Any]:
+    """Map each failed item of a batch to its own ErrorResponse.
+
+    An Exception among the results of run_predict_batch becomes an
+    ErrorResponse with its message, and its traceback when return_traceback,
+    as the single-item handler answers; a WorkerPredictionError keeps the
+    predictor's own message and traceback. Every failure is logged. The other
+    results are returned as they are, in the same order.
+    """
+    return [
+        (
+            _item_error_response(result, return_traceback, predictor)
+            if isinstance(result, Exception)
+            else result
+        )
+        for result in results
+    ]
+
+
+def _item_error_response(
+    error: Exception, return_traceback: bool, predictor: Optional[str]
+) -> ErrorResponse:
+    if isinstance(error, WorkerPredictionError):
+        message, error_traceback = error.message, error.traceback
+        predictor = error.predictor
+    else:
+        message = str(error)
+        error_traceback = "".join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        )
+    logging.error(
+        "batch item failed: %s\n%s",
+        message,
+        error_traceback or "(no traceback)",
+        extra={"predictor": predictor},
+    )
+    return ErrorResponse(
+        message=message,
+        traceback=error_traceback if return_traceback else None,
+    )
 
 
 async def _call(function: Callable, /, *args: Any, **kwargs: Any) -> Any:
