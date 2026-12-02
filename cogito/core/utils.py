@@ -325,7 +325,7 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     return [await _call(predictor.predict, **kwargs) for kwargs in all_kwargs]
 
 
-async def _call(function: Callable, *args: Any, **kwargs: Any) -> Any:
+async def _call(function: Callable, /, *args: Any, **kwargs: Any) -> Any:
     if inspect.iscoroutinefunction(function):
         result = await function(*args, **kwargs)
     else:

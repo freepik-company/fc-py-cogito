@@ -104,6 +104,11 @@ class DefaultedPredict(SyncPredict):
         return Result(length=len(text) * times)
 
 
+class FunctionArgPredict(SyncPredict):
+    def predict(self, function: str) -> Result:
+        return Result(length=len(function))
+
+
 class ShortBatch(SyncBatch):
     def predict_batch(self, inputs: List[Item]) -> List[Result]:
         return [Result(length=0)]
@@ -164,6 +169,11 @@ class TestFallbackToPredict(unittest.TestCase):
         results = run(predictor, [request_model(text="abcd"), request_model(text="")])
 
         self.assertEqual(results, [Result(length=4), Result(length=0)])
+
+    def test_predict_may_take_a_parameter_named_function(self):
+        self.assertEqual(
+            run(FunctionArgPredict(), [{"function": "abc"}]), [Result(length=3)]
+        )
 
     def test_empty_batch_calls_nothing(self):
         predictor = SyncPredict()
