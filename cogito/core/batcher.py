@@ -1,8 +1,25 @@
 import asyncio
 import inspect
+import logging
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, Union
 
+_logger = logging.getLogger(__name__)
+
 BatchCallable = Callable[[List[Any]], Union[List[Any], Awaitable[List[Any]]]]
+
+_Entry = Tuple[Any, asyncio.Future, float]
+
+
+class BatchError(RuntimeError):
+    """
+    A batch failed. Each caller of the batch gets its own BatchError, whose
+    __cause__ is what predict_batch raised.
+    """
+
+
+# Queued by aclose(drain=True): the consumer dispatches what is ahead of it, then
+# stops.
+_STOP = object()
 
 
 class Batcher:
@@ -14,12 +31,26 @@ class Batcher:
     time, in submission order, and each caller gets the result at its position.
 
     predict_batch is any callable taking a list of items and returning a list of
-    results of the same length and order: a ``def`` (run in a thread so the event
-    loop is not blocked), an ``async def``, or a callable returning an awaitable.
-    If it raises, every caller of that batch gets the exception.
+    results of the same length and order:
 
-    It does not depend on FastAPI: it runs on whatever event loop submit() is
-    first awaited on, in-process or inside a worker.
+    - an ``async def`` (or a ``functools.partial`` of one, or an object with an
+      ``async def __call__``) runs on the event loop;
+    - anything else is a blocking function and runs in a worker thread, so it
+      does not block the event loop. If it returns an awaitable, that is awaited
+      on the event loop, but the call itself has no running loop: it must not
+      call ``asyncio.get_running_loop()``, ``create_task()`` and the like.
+
+    Only those two kinds are supported: a sync callable that needs the running
+    loop to build its awaitable fails its batch.
+
+    Whatever it raises, a cancellation, SystemExit or KeyboardInterrupt included,
+    fails that batch only: each of its callers gets a BatchError chained to it,
+    and the next batch runs as usual.
+
+    It does not depend on FastAPI. It runs on the event loop submit() is awaited
+    on, in-process or inside a worker. Once that loop is closed, or its consumer
+    has stopped, the next submit() starts over on the caller's loop; while it is
+    still running, submit() from another loop raises RuntimeError.
     """
 
     def __init__(
@@ -34,8 +65,12 @@ class Batcher:
         if max_wait_ms < 0:
             raise ValueError("max_wait_ms must not be negative")
         self._predict_batch = predict_batch
+        self._is_async = inspect.iscoroutinefunction(
+            predict_batch
+        ) or inspect.iscoroutinefunction(getattr(type(predict_batch), "__call__", None))
         self._max_batch_size = max_batch_size
         self._max_wait = max_wait_ms / 1000
+        self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queue: Optional[asyncio.Queue] = None
         self._consumer: Optional[asyncio.Task] = None
         self._closed = False
@@ -45,26 +80,35 @@ class Batcher:
         if self._closed:
             raise RuntimeError("The batcher is closed")
         loop = asyncio.get_running_loop()
-        if self._consumer is None:
-            self._queue = asyncio.Queue()
-            self._consumer = loop.create_task(self._consume())
+        if self._loop is not loop and self._is_running():
+            raise RuntimeError("The batcher runs on another event loop")
+        if self._loop is not loop or self._consumer.done():
+            self._start(loop)
         future = loop.create_future()
         self._queue.put_nowait((item, future, loop.time()))
         return await future
 
-    async def aclose(self) -> None:
-        """Stop dispatching batches; pending submissions raise RuntimeError."""
+    async def aclose(self, drain: bool = True) -> None:
+        """
+        Stop the batcher; later submissions raise RuntimeError.
+
+        With drain, the running batch and the queued submissions are dispatched
+        first. Without it, they raise RuntimeError at once, although a blocking
+        predict_batch already running in its thread still runs to the end.
+        """
         self._closed = True
-        if self._consumer is None:
+        if not self._is_running():
             return
-        self._consumer.cancel()
-        try:
-            await self._consumer
-        except asyncio.CancelledError:
-            pass
-        finally:
-            # A consumer cancelled before its first step never ran its finally.
-            self._fail_pending([])
+        if self._loop is not asyncio.get_running_loop():
+            raise RuntimeError("The batcher runs on another event loop")
+        if drain:
+            self._queue.put_nowait(_STOP)
+        else:
+            self._consumer.cancel()
+        # wait() does not raise what the consumer raised: _log_stop logs it.
+        await asyncio.wait({self._consumer})
+        # A consumer cancelled before its first step never ran its finally.
+        self._fail_pending([], None)
 
     async def __aenter__(self) -> "Batcher":
         return self
@@ -72,67 +116,130 @@ class Batcher:
     async def __aexit__(self, *exc_info: Any) -> None:
         await self.aclose()
 
+    def _is_running(self) -> bool:
+        return (
+            self._consumer is not None
+            and not self._consumer.done()
+            and not self._loop.is_closed()
+        )
+
+    def _start(self, loop: asyncio.AbstractEventLoop) -> None:
+        # Whatever a previous loop left queued belongs to that loop: its consumer
+        # failed it when it stopped, or the loop is gone.
+        self._loop = loop
+        self._queue = asyncio.Queue()
+        self._consumer = loop.create_task(self._consume())
+        self._consumer.add_done_callback(_log_stop)
+
     async def _consume(self) -> None:
-        batch: List[Tuple[Any, asyncio.Future, float]] = []
+        batch: List[_Entry] = []
+        cause: Optional[BaseException] = None
         try:
             while True:
-                batch = [await self._queue.get()]
-                await self._fill(batch)
+                entry = await self._queue.get()
+                if entry is _STOP:
+                    return
+                batch = [entry]
+                stop = await self._fill(batch)
                 batch = [entry for entry in batch if not entry[1].done()]
                 if batch:
                     await self._dispatch(batch)
                 batch = []
+                if stop:
+                    return
+        except BaseException as e:
+            cause = e
+            raise
         finally:
-            # Cancelled by aclose(), or a BaseException escaped the batch
-            # callable: nobody would resolve these futures any more.
-            self._fail_pending(batch)
+            # Stopped by aclose() or by the shutdown of its loop: nobody would
+            # resolve these futures any more.
+            self._fail_pending(batch, cause)
 
-    def _fail_pending(self, batch: List[Tuple[Any, asyncio.Future, float]]) -> None:
-        self._closed = True
+    def _fail_pending(
+        self, batch: List[_Entry], cause: Optional[BaseException]
+    ) -> None:
         pending = [future for _, future, _ in batch]
         while not self._queue.empty():
-            pending.append(self._queue.get_nowait()[1])
+            entry = self._queue.get_nowait()
+            if entry is not _STOP:
+                pending.append(entry[1])
         for future in pending:
             if not future.done():
-                future.set_exception(RuntimeError("The batcher stopped"))
+                error = RuntimeError("The batcher stopped")
+                error.__cause__ = cause
+                future.set_exception(error)
 
-    async def _fill(self, batch: List[Tuple[Any, asyncio.Future, float]]) -> None:
+    async def _fill(self, batch: List[_Entry]) -> bool:
+        """Add entries to batch until it is due; True if it reached _STOP."""
         loop = asyncio.get_running_loop()
         deadline = batch[0][2] + self._max_wait
         while len(batch) < self._max_batch_size:
             if not self._queue.empty():
-                batch.append(self._queue.get_nowait())
-                continue
-            remaining = deadline - loop.time()
-            if remaining <= 0:
-                return
-            try:
-                batch.append(await asyncio.wait_for(self._queue.get(), remaining))
-            except asyncio.TimeoutError:
-                return
+                entry = self._queue.get_nowait()
+            else:
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    return False
+                try:
+                    entry = await asyncio.wait_for(self._queue.get(), remaining)
+                except asyncio.TimeoutError:
+                    return False
+            if entry is _STOP:
+                return True
+            batch.append(entry)
+        return False
 
-    async def _dispatch(self, batch: List[Tuple[Any, asyncio.Future, float]]) -> None:
+    async def _dispatch(self, batch: List[_Entry]) -> None:
         items = [item for item, _, _ in batch]
+        # The callable runs in its own task, so a CancelledError it raises fails
+        # this batch only, while a cancellation of the consumer itself (aclose or
+        # the shutdown of its loop) still stops it: wait() raises it here.
+        call = asyncio.ensure_future(self._call(items))
         try:
-            results = await self._call(items)
+            await asyncio.wait({call})
+        except asyncio.CancelledError:
+            call.cancel()
+            raise
+        failed, value = call.result()
+        if not failed:
+            for (_, future, _), result in zip(batch, value):
+                if not future.done():
+                    future.set_result(result)
+            return
+        for _, future, _ in batch:
+            if not future.done():
+                # One exception per caller, so their tracebacks do not pile up on
+                # a shared one. Never the original: a CancelledError, SystemExit
+                # or KeyboardInterrupt raised in a caller's task would stop the
+                # event loop and every other request with it.
+                error = BatchError(f"predict_batch raised {type(value).__name__}")
+                error.__cause__ = value
+                future.set_exception(error)
+
+    async def _call(self, items: List[Any]) -> Tuple[bool, Any]:
+        """
+        Run the callable, returning what it raised instead of raising it.
+
+        A SystemExit or KeyboardInterrupt escaping a task stops the event loop.
+        """
+        try:
+            if self._is_async:
+                results = await self._predict_batch(items)
+            else:
+                results = await asyncio.to_thread(self._predict_batch, items)
+            if inspect.isawaitable(results):
+                results = await results
             if len(results) != len(items):
                 raise RuntimeError(
                     f"predict_batch returned {len(results)} results "
                     f"for {len(items)} inputs"
                 )
-        except Exception as e:
-            for _, future, _ in batch:
-                if not future.done():
-                    future.set_exception(e)
-            return
-        for (_, future, _), result in zip(batch, results):
-            if not future.done():
-                future.set_result(result)
+            return False, results
+        except BaseException as e:
+            return True, e
 
-    async def _call(self, items: List[Any]) -> List[Any]:
-        if inspect.iscoroutinefunction(self._predict_batch):
-            return await self._predict_batch(items)
-        results = await asyncio.to_thread(self._predict_batch, items)
-        if inspect.isawaitable(results):
-            results = await results
-        return results
+
+def _log_stop(consumer: asyncio.Task) -> None:
+    # Retrieving the exception also spares "Task exception was never retrieved".
+    if not consumer.cancelled() and consumer.exception() is not None:
+        _logger.error("The batcher stopped unexpectedly", exc_info=consumer.exception())
