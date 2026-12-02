@@ -301,20 +301,23 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     Without one, predict is called once per input, in order, with the input's
     fields as keyword arguments, as the single-item handler does; each input is
     a pydantic model of predict's parameters or a mapping of them. A def
-    predict or override runs on the caller's thread.
+    predict or override runs in a worker thread, so it does not block the
+    event loop; whatever it returns that is awaitable is awaited.
     """
     if overrides_predict_batch(predictor):
-        results = predictor.predict_batch(list(inputs))
-        if inspect.isawaitable(results):
-            results = await results
-        return results
+        return await _call(predictor.predict_batch, list(inputs))
 
-    is_async = inspect.iscoroutinefunction(predictor.predict)
-    results = []
-    for item in inputs:
-        result = predictor.predict(**_predict_kwargs(item))
-        results.append(await result if is_async else result)
-    return results
+    return [await _call(predictor.predict, **_predict_kwargs(item)) for item in inputs]
+
+
+async def _call(function: Callable, *args: Any, **kwargs: Any) -> Any:
+    if inspect.iscoroutinefunction(function):
+        result = await function(*args, **kwargs)
+    else:
+        result = await asyncio.to_thread(function, *args, **kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
 
 
 def _predict_kwargs(item: Any) -> Dict[str, Any]:

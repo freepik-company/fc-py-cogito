@@ -1,4 +1,5 @@
 import asyncio
+import threading
 import unittest
 from typing import List
 
@@ -64,6 +65,43 @@ class FailingPredict(SyncPredict):
         if text == "boom":
             raise ValueError("boom")
         return super().predict(text)
+
+
+class ThreadRecordingPredict(SyncPredict):
+    def predict(self, text: str) -> Result:
+        self.predict_calls.append(threading.get_ident())
+        return Result(length=len(text))
+
+
+class ThreadRecordingBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        self.batch_calls.append(threading.get_ident())
+        return [Result(length=len(item.text)) for item in inputs]
+
+
+class AwaitableReturningPredict(SyncPredict):
+    """A def predict that returns an awaitable, as a sync decorator would."""
+
+    def predict(self, text: str):
+        async def predict():
+            return Result(length=len(text))
+
+        return predict()
+
+
+class AwaitableReturningBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]):
+        async def predict_batch():
+            return [Result(length=len(item.text)) for item in inputs]
+
+        return predict_batch()
+
+
+def run_on_loop(predictor, inputs):
+    async def main():
+        return threading.get_ident(), await run_predict_batch(predictor, inputs)
+
+    return asyncio.run(main())
 
 
 def run(predictor, inputs):
@@ -133,6 +171,34 @@ class TestPredictBatchOverride(unittest.TestCase):
                 self.assertEqual(results, [Result(length=10), Result(length=30)])
                 self.assertEqual(predictor.batch_calls, [inputs])
                 self.assertEqual(predictor.predict_calls, [])
+
+
+class TestSyncCodeAndAwaitables(unittest.TestCase):
+    def test_sync_predict_runs_off_the_event_loop_thread(self):
+        predictor = ThreadRecordingPredict()
+
+        loop_thread, results = run_on_loop(predictor, [{"text": "a"}, {"text": "ab"}])
+
+        self.assertEqual(results, [Result(length=1), Result(length=2)])
+        self.assertEqual(len(predictor.predict_calls), 2)
+        self.assertNotIn(loop_thread, predictor.predict_calls)
+
+    def test_sync_override_runs_off_the_event_loop_thread(self):
+        predictor = ThreadRecordingBatch()
+
+        loop_thread, results = run_on_loop(predictor, [Item(text="abc")])
+
+        self.assertEqual(results, [Result(length=3)])
+        self.assertEqual(len(predictor.batch_calls), 1)
+        self.assertNotIn(loop_thread, predictor.batch_calls)
+
+    def test_awaitable_results_of_def_methods_are_awaited(self):
+        self.assertEqual(
+            run(AwaitableReturningPredict(), [{"text": "ab"}]), [Result(length=2)]
+        )
+        self.assertEqual(
+            run(AwaitableReturningBatch(), [Item(text="abcd")]), [Result(length=4)]
+        )
 
 
 if __name__ == "__main__":
