@@ -61,9 +61,9 @@ MODULE = os.path.splitext(os.path.basename(__file__))[0]
 
 # name: (predictor class in this module, torchvision constructor, batch size)
 MODELS = {
-    "resnet50": ("Resnet50", "resnet50", 16),
-    "vit_b_16": ("VitB16", "vit_b_16", 8),
-    "convnext_tiny": ("ConvnextTiny", "convnext_tiny", 16),
+    "resnet50": ("Resnet50", "resnet50", 64),
+    "vit_b_16": ("VitB16", "vit_b_16", 32),
+    "convnext_tiny": ("ConvnextTiny", "convnext_tiny", 64),
 }
 DEDICATED = {"gpus": 1}
 HALF = {"gpus": 0.5, "gpu_memory": 0.4, "gpu_compute": 50}
@@ -565,7 +565,10 @@ def _workers(resources):
 
 
 def run_scenario(predictors, args, overshoot=False):
-    server = Server(predictors, args.threads, args.port, args.device)
+    # The overshooting request needs a free thread of its predictor's worker
+    # while the load keeps the others busy.
+    threads = args.threads + 1 if overshoot else args.threads
+    server = Server(predictors, threads, args.port, args.device)
     try:
         server.wait_ready()
         before = _workers(server.resources())
