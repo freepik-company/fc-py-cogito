@@ -469,6 +469,7 @@ A single cogito application can serve several predictors, each with a fraction o
 - [Config v2: Several Predictors](#config-v2-several-predictors)
 - [GPU Resources](#gpu-resources)
 - [Scheduling: Placing Predictors on GPUs](#scheduling-placing-predictors-on-gpus)
+- [MIG: Full Isolation on a MIG Instance](#mig-full-isolation-on-a-mig-instance)
 - [Enforcement Modes](#enforcement-modes)
 - [Example: Two Predictors Sharing a GPU](#example-two-predictors-sharing-a-gpu)
 
@@ -510,6 +511,7 @@ To run one of the predictors outside the server, name it with `--predictor` in [
 | `gpus` | `0` (default), a fraction in `(0, 1]`, or a positive integer | How many GPUs the predictor is placed on. `0` means no GPU constraint: the predictor is not placed and inherits the GPUs of the gateway. A fraction shares one GPU with other predictors; an integer `n` takes `n` whole GPUs. |
 | `gpu_memory` | a fraction in `(0, 1]` | The GPU memory (VRAM) cap, as a fraction of the device memory. It becomes a cap in bytes on the smallest device the worker sees (see [GPU Memory Limit](#gpu-memory-limit)). |
 | `gpu_compute` | a percentage, `1` to `100` | The share of the GPU's streaming multiprocessors (see [GPU Compute Share](#gpu-compute-share)). |
+| `isolation` | `mig` | Full isolation: the predictor runs alone on a whole MIG instance whose share of its GPU is at least `gpus` (see [MIG: Full Isolation on a MIG Instance](#mig-full-isolation-on-a-mig-instance)). |
 
 `gpus` decides where a predictor runs; `gpu_memory` and `gpu_compute` cap it on every GPU it sees, so they also apply with `gpus: 0`. Placing two predictors with `gpus: 0.5` on one GPU does not cap them by itself: set `gpu_memory` and `gpu_compute` too.
 
@@ -530,13 +532,45 @@ Two strategies choose the GPU for a fraction:
 
 When a request does not fit, the application does not start and the error reports the requested and the free capacity, e.g. `Unable to place predictor 'classifier': it requests 0.5 GPU and no device has that much free.` This is also what a predictor with `gpus > 0` gets on a host without GPUs. Placement is a heuristic (bin-packing is NP-hard): a set of requests it rejects may still fit some other placement.
 
+### MIG: Full Isolation on a MIG Instance
+
+On an A100, A30 or H100 the operator can split a GPU into MIG (Multi-Instance GPU) instances, each with its own memory and streaming multiprocessors, so a fault or an out-of-memory error in one instance does not reach the others. Cogito lists the instances it finds through NVML (see [GPU Inventory](#gpu-inventory)) and places predictors on them; it never creates, destroys or reconfigures them. Create them first, e.g. on an A100-40GB:
+
+```bash
+sudo nvidia-smi -i 0 -mig 1                       # MIG mode on GPU 0 (idle GPU, may need a reset)
+sudo nvidia-smi mig -i 0 -cgi 1g.5gb,3g.20gb -C   # two GPU instances, each with its compute instance
+nvidia-smi -L                                     # lists MIG-<uuid> for each instance
+```
+
+```yaml
+predictors:
+  - name: tagger
+    class: predict_tagger:Predictor
+    resources:
+      gpus: 0.1          # fits a 1g.5gb (size ~0.119)
+      isolation: mig
+  - name: sdxl
+    class: predict_sdxl:Predictor
+    resources:
+      gpus: 0.45         # fits a 3g.20gb (size ~0.488)
+      isolation: mig
+```
+
+- **Which predictors go to MIG.** A predictor with `isolation: mig`; and, on a host where **every** GPU the gateway sees is in MIG mode, any predictor with `gpus > 0`. On a host with GPUs both in and out of MIG mode, only `isolation: mig` goes to a MIG instance: the other requests are placed on the GPUs out of MIG mode exactly as on a host without MIG. This is narrower than "any predictor on a GPU in MIG mode" on purpose: a mixed host keeps placing its shared and whole-GPU requests as before, and an instance is only taken by a predictor that asked for one or that has nowhere else to run. A GPU in MIG mode never takes a fraction or a whole-GPU request: CUDA cannot run on it as a whole device.
+- **Size and fit.** An instance's size is its memory over its GPU's memory (`/resources` shows it as `size`, e.g. about `0.119` for a 1g.5gb and `0.488` for a 3g.20gb of an A100-40GB, since NVML reports slightly less than the nominal memory). A predictor takes the **smallest free instance whose size is at least `gpus`**, ties to the one with fewer GPU slices (a 3g.20gb before a 4g.20gb), then the lowest GPU index and instance ids. An instance is never shared. MIG requests are placed before the others, from largest to smallest, ties in declaration order.
+- **Pinning.** The worker starts with `CUDA_VISIBLE_DEVICES=MIG-<uuid>`, so it sees that instance alone, and without CUDA MPS (`WorkerSpec.mps=False`). A fatal GPU fault then restarts its worker alone; the predictors on other instances keep serving.
+- **Limits.** With `isolation: mig`, `gpus` must be in `(0, 1]` (a CUDA process runs on one MIG instance) and `gpu_compute` is rejected (the instance has its own compute). `gpu_memory` is still accepted, as a fraction of the **instance's** memory, and only caps PyTorch's allocator: the instance itself is the hard limit. A predictor with `gpus: 0` is not placed and inherits the gateway's GPUs as usual; with `gpu_memory` or `gpu_compute` on a host whose GPUs are all in MIG mode it is rejected, since there is no whole GPU to cap.
+- **Errors.** When no free instance is large enough, the application does not start: `Unable to place predictor 'sdxl' on a MIG instance: it requests 0.6 of a GPU and no free MIG instance is that large.`, followed by the requests and every instance with its profile, memory, size and whether it is free or taken by a predictor. The sizes are rounded down, so asking for the size shown always fits. On a host whose GPUs are all in MIG mode a request above `1` is rejected too.
+
+To check the isolation on a real GPU, see [Validating MIG Isolation on a Real GPU](#validating-mig-isolation-on-a-real-gpu).
+
 ### Enforcement Modes
 
 How strictly the caps hold depends on the host:
 
 - **CUDA MPS** (recommended when predictors share a GPU): start the MPS control daemon (`nvidia-cuda-mps-control -d`) before cogito. Each worker gets a hard memory cap (`CUDA_MPS_PINNED_DEVICE_MEM_LIMIT`) and its compute share (`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`, Volta and newer). Isolation is partial: every worker on a GPU shares the MPS server, so a fatal GPU fault in one predictor (e.g. an illegal memory access) can break the others. Cogito then restarts every worker on that GPU together; a worker that exits on its own is restarted with an exponential backoff.
 - **Without MPS** (degraded mode): the predictors are still placed, but the compute share is not enforced and the memory cap only applies to PyTorch's allocator (when `torch` is installed). Cogito logs `GPU limits are not enforced: CUDA MPS is not running (degraded mode)` once at startup, naming each affected predictor.
-- **MIG** (Multi-Instance GPU) placement, which would give each predictor full fault isolation, is not supported yet.
+- **MIG** (Multi-Instance GPU): a predictor placed on a MIG instance (see [MIG: Full Isolation on a MIG Instance](#mig-full-isolation-on-a-mig-instance)) has its own memory and compute, enforced by the GPU, and full fault isolation: a fatal fault restarts its worker alone. MPS does not serve it.
 
 On Kubernetes, the NVIDIA device plugin can run the MPS control daemon for you: see [Running Cogito on Kubernetes with the NVIDIA Device Plugin and CUDA MPS](docs/kubernetes-mps.md).
 
@@ -1247,7 +1281,7 @@ This approach ensures that traffic is only directed to your service when it's fu
 - **Response**: Plain text in Prometheus exposition format
 - **Usage**: Can be scraped by Prometheus to monitor application metrics like request count, latency, and resource usage.
 - **GPU gauges**: read from the same NVML read as `/resources` (it needs the `cogito[gpu]` extra), labelled with `device`, the NVML index of the GPU, and, but for the last one, `predictor`:
-  - `gpu_allocated_fraction`: the share of the GPU allocated to the predictor, its `resources.gpus` on its device, or `1` on each device of a whole-GPU request. No series for a predictor that is not placed (`gpus: 0`) or that runs in process.
+  - `gpu_allocated_fraction`: the share of the GPU allocated to the predictor, its `resources.gpus` on its device, or `1` on each device of a whole-GPU request. A predictor on a MIG instance has the instance's `size`, labelled with the index of the instance's GPU. No series for a predictor that is not placed (`gpus: 0`) or that runs in process.
   - `gpu_memory_used_bytes`: the device memory NVML reports for the predictor's process on the GPU.
   - `gpu_utilization_percent`: the percent of time the predictor's process used the GPU's streaming multiprocessors since the previous read, in NVML's latest sample of it. No series when NVML has no sample of the process in that window. NVML may return no samples for an idle predictor, and `/resources` and `/metrics` share the window, so two reads close together can leave the second one without a sample. An absent series therefore proves neither that the predictor was idle nor that the read failed: `0` is exported only when NVML measured it. Dashboards and alerts should not read an absent `gpu_utilization_percent` (e.g. `absent()`) as idle or as down.
   - `gpu_device_utilization_percent`: the utilisation of the whole GPU, every process on it.
@@ -1268,13 +1302,17 @@ This approach ensures that traffic is only directed to your service when it's fu
         "uuid": "GPU-5c3a...",
         "name": "NVIDIA L40S",
         "memory": {"total": 48318382080, "used": 20401094656, "free": 27917287424},
-        "utilization": {"gpu": 37, "memory": 12}
+        "utilization": {"gpu": 37, "memory": 12},
+        "mig_mode": false,
+        "mig_instances": []
       }
     ],
     "predictors": {
       "sdxl": {
         "allocation": {
           "gpus": 0.5,
+          "isolation": null,
+          "mig_instance": null,
           "devices": [0],
           "cuda_visible_devices": "0",
           "gpu_memory_limit": 24159191040,
@@ -1285,7 +1323,8 @@ This approach ensures that traffic is only directed to your service when it's fu
     }
   }
   ```
-- **Allocation**: in worker mode, what the predictor's worker was started with: its `resources.gpus`, the devices it sees, its memory cap in bytes per device and its compute share in (0, 1]. `devices` are NVML indices, the same as `devices[].index` (workers run with `CUDA_DEVICE_ORDER=PCI_BUS_ID`); it is `null` only for a predictor with `gpus: 0` and no `gpu_memory` or `gpu_compute`, which inherits the GPUs of the gateway. With a cap, it lists every GPU it inherits. In process `allocation` is `null`: the predictor uses the GPUs of the process.
+- **MIG**: `mig_mode` tells whether the GPU is in MIG mode, and `mig_instances` lists the MIG instances of a GPU in MIG mode that this process may use: `uuid` (`MIG-…`), `name`, `profile` (e.g. `3g.20gb`), `memory_total` in bytes, `size` (its share of the GPU, see [MIG: Full Isolation on a MIG Instance](#mig-full-isolation-on-a-mig-instance)), `gpu_slices`, `compute_slices`, `gpu_instance_id` and `compute_instance_id`. NVML reports no utilisation for a GPU in MIG mode, so its `utilization` is `null`.
+- **Allocation**: in worker mode, what the predictor's worker was started with: its `resources.gpus` and `resources.isolation`, `mig_instance` (the UUID of the MIG instance it is pinned to, else `null`), the devices it sees (the `MIG-…` UUID for a MIG instance), its memory cap in bytes per device and its compute share in (0, 1]. `devices` are NVML indices, the same as `devices[].index` (workers run with `CUDA_DEVICE_ORDER=PCI_BUS_ID`); it is `null` only for a predictor with `gpus: 0` and no `gpu_memory` or `gpu_compute`, which inherits the GPUs of the gateway. With a cap, it lists every GPU it inherits. In process `allocation` is `null`: the predictor uses the GPUs of the process.
 - **Usage**: the PID of the predictor's process (its worker, or the gateway in process) and the device memory NVML reports for it, summed over the GPUs it sees. `gpu_memory_used` is never a partial total: it is `null` when one of those GPUs cannot be read or NVML cannot list its processes, when NVML cannot tell the memory of the PID, when NVML does not list the PID (under CUDA MPS, or before the process uses a GPU), and always when cogito runs outside the host's PID namespace (a container without `hostPID`), where its PIDs cannot be matched with the host PIDs NVML reports. Only the predictor's own process counts: GPU work done in its child processes (e.g. a vLLM engine core, `torch.multiprocessing` workers) is not included.
 
 #### Version Endpoint
@@ -1316,6 +1355,7 @@ This section documents the core classes and methods available in the Cogito SDK 
   - [GPU Memory Limit](#gpu-memory-limit)
   - [Degraded Mode and Out-of-Memory Errors](#degraded-mode-and-out-of-memory-errors)
   - [Validating GPU Limits on a Real GPU](#validating-gpu-limits-on-a-real-gpu)
+  - [Validating MIG Isolation on a Real GPU](#validating-mig-isolation-on-a-real-gpu)
 
 ### Prediction Module
 
@@ -1489,7 +1529,9 @@ for device in inventory.devices:
     print(device.index, device.uuid, device.name, device.total_memory)
 ```
 
-The result is a plain dataclass, `GPUInventory`, whose `devices` is a tuple of `GPUDevice(index, uuid, name, total_memory)`. `index` is the NVML index, which follows PCI bus order, `uuid` is the one `nvidia-smi -L` shows (`GPU-…`), and `total_memory` is in bytes.
+The result is a plain dataclass, `GPUInventory`, whose `devices` is a tuple of `GPUDevice(index, uuid, name, total_memory, mig_mode)`. `index` is the NVML index, which follows PCI bus order, `uuid` is the one `nvidia-smi -L` shows (`GPU-…`), `total_memory` is in bytes and `mig_mode` tells whether the GPU is in MIG mode.
+
+Its `mig_devices` is a tuple of `MIGDevice`, one per MIG instance of the GPUs in MIG mode, by GPU and instance index: `parent_index` and `parent_uuid` (its GPU), `uuid` (`MIG-…`, as `nvidia-smi -L` shows it), `name`, `profile` (e.g. `1g.5gb`), `total_memory` and `parent_total_memory` in bytes, `gpu_slices`, `compute_slices`, `gpu_instance_id`, `compute_instance_id`, and the property `size`, its memory over its GPU's. They are the instances the operator created: cogito only reads them. A GPU without MIG support is listed with `mig_mode` false; an instance NVML cannot read is left out with a warning.
 
 It never raises. Without the `gpu` extra, without an NVIDIA driver, or when NVML cannot count the GPUs, the inventory is empty, as on a CPU-only host. A single GPU that NVML cannot read (no permission for this process, or fallen off the bus) is left out with a warning; the others are kept with their index.
 
@@ -1497,7 +1539,7 @@ NVML sees every GPU of the host, so the inventory is filtered with `CUDA_VISIBLE
 
 - Unset: every GPU.
 - `""`: none.
-- Otherwise its entries, in order. An entry is an index (ASCII digits) or a UUID prefix (`GPU-8f3a`). As in CUDA, the list ends at the first invalid entry: an empty one, a negative index, or one that names no GPU. It also ends at an ambiguous UUID prefix or a GPU already listed; CUDA does not document these cases, so the inventory neither guesses nor counts a GPU twice. MIG instances (`MIG-…`) are not listed yet, so a MIG entry ends the list as well. Except for an empty entry or a negative index, the entry that ends the list is logged as a warning, together with the entries it drops.
+- Otherwise its entries, in order. An entry is an index (ASCII digits) or a UUID prefix (`GPU-8f3a`). As in CUDA, the list ends at the first invalid entry: an empty one, a negative index, or one that names no GPU. It also ends at an ambiguous UUID prefix or a GPU already listed; CUDA does not document these cases, so the inventory neither guesses nor counts a GPU twice. A GPU in MIG mode brings its MIG instances along. An entry can also be the full UUID of a MIG instance (`MIG-…`, as a Kubernetes node hands a container one instance): that instance is listed with its GPU, and the GPU's other instances are not. A MIG entry that names no instance NVML lists, or one already listed, ends the list as well. Except for an empty entry or a negative index, the entry that ends the list is logged as a warning, together with the entries it drops.
 
 Indices are NVML indices. They are the CUDA ordinals only under `CUDA_DEVICE_ORDER=PCI_BUS_ID`, which every worker is given; give it to the gateway as well when its `CUDA_VISIBLE_DEVICES` lists indices. Without it, a warning is logged for each index read.
 
@@ -1558,3 +1600,15 @@ echo quit | nvidia-cuda-mps-control            # stop it
 ```
 
 It starts two workers per check and prints a JSON report: a worker capped with `--cap-mb` (2048 by default) gets a `PredictorOutOfMemoryError` beyond its cap while its uncapped sibling keeps allocating; with MPS the cap still holds after the predictor lifts PyTorch's own cap, and a worker with a `0.25` compute share is clearly slower at a matmul than one with the whole GPU: the median of 5 interleaved measurements is at most `0.75` of it. Not `0.25`, because a power- or clock-bound GPU runs fewer SMs faster (an L4 measured `0.45`). It exits with 1 if a check fails. It tests a single GPU, `--device` (an index or a UUID as `nvidia-smi` names it, `0` by default), and overrides `CUDA_VISIBLE_DEVICES` with it.
+
+#### Validating MIG Isolation on a Real GPU
+
+`scripts/validate_mig_isolation.py` checks MIG placement on a host with a GPU that supports MIG (A100, A30, H100), CUDA and `torch`, from a checkout with cogito installed (`pip install -e ".[gpu]"`), once the operator has created at least two MIG instances:
+
+```bash
+sudo nvidia-smi -i 0 -mig 1                          # MIG mode on GPU 0 (reset the GPU if it asks)
+sudo nvidia-smi mig -i 0 -cgi 1g.5gb,3g.20gb -C      # two instances on an A100-40GB
+python scripts/validate_mig_isolation.py
+```
+
+It places two predictors with `isolation: mig` through the gateway's own `build_worker_specs`, `faulty` on the smallest instance and `sibling` on the next, and prints a JSON report. It checks that the instances are listed in the inventory and on `/resources`, that each worker runs with `CUDA_VISIBLE_DEVICES=MIG-<uuid>` of its own instance and without CUDA MPS, and that a real illegal memory access in `faulty` fails its request with a `GPUFaultError` and restarts its worker, while `sibling` keeps serving on the same process with the tensor it allocated at setup intact. It exits with 1 if a check fails.
