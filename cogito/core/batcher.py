@@ -3,6 +3,8 @@ import inspect
 import logging
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, Union
 
+from cogito.core.exceptions import NoThreadsAvailableError
+
 _logger = logging.getLogger(__name__)
 
 BatchCallable = Callable[[List[Any]], Union[List[Any], Awaitable[List[Any]]]]
@@ -50,6 +52,14 @@ class Batcher:
     be a real Ctrl+C or exit: it fails the batch and the queue, then stops the
     loop.
 
+    With max_queue_size, at most that many submissions wait for a batch: once
+    the queue is full, submit() raises NoThreadsAvailableError at once (answered
+    with 429 by the server) instead of letting the latency grow without bound.
+    Only the waiting submissions count, not the batch being filled or run, so up
+    to max_queue_size + max_batch_size are in flight; a caller cancelled while
+    queued keeps its slot until the consumer skips it. Without it, the queue has
+    no bound.
+
     It does not depend on FastAPI. It runs on the event loop submit() is awaited
     on, in-process or inside a worker. Once that loop is closed, or its consumer
     has stopped, the next submit() starts over on the caller's loop; while it is
@@ -62,17 +72,24 @@ class Batcher:
         *,
         max_batch_size: int,
         max_wait_ms: float,
+        max_queue_size: Optional[int] = None,
     ):
         if max_batch_size < 1:
             raise ValueError("max_batch_size must be at least 1")
         if max_wait_ms < 0:
             raise ValueError("max_wait_ms must not be negative")
+        if max_queue_size is not None and max_queue_size < 1:
+            raise ValueError("max_queue_size must be at least 1")
         self._predict_batch = predict_batch
         self._is_async = inspect.iscoroutinefunction(
             predict_batch
         ) or inspect.iscoroutinefunction(getattr(type(predict_batch), "__call__", None))
         self._max_batch_size = max_batch_size
         self._max_wait = max_wait_ms / 1000
+        self._max_queue_size = max_queue_size
+        self._name = getattr(
+            predict_batch, "__qualname__", type(predict_batch).__qualname__
+        )
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queue: Optional[asyncio.Queue] = None
         self._consumer: Optional[asyncio.Task] = None
@@ -87,6 +104,11 @@ class Batcher:
             raise RuntimeError("The batcher runs on another event loop")
         if self._loop is not loop or self._consumer.done():
             self._start(loop)
+        if (
+            self._max_queue_size is not None
+            and self._queue.qsize() >= self._max_queue_size
+        ):
+            raise NoThreadsAvailableError(self._name)
         future = loop.create_future()
         self._queue.put_nowait((item, future, loop.time()))
         return await future
