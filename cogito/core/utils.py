@@ -1,5 +1,6 @@
 import asyncio
 from contextlib import contextmanager
+import functools
 import importlib
 import inspect
 import logging
@@ -7,6 +8,7 @@ import os
 import threading
 import time
 import traceback
+import types
 from inspect import Parameter, signature
 from typing import Any, Callable, Dict, Iterator, List, Optional, Union, get_type_hints
 
@@ -287,6 +289,73 @@ def _check_predict_batch_override(predict_batch):
             "The predictor does not override predict_batch: batch models are "
             "built from the type hints of its own predict_batch"
         )
+
+
+def overrides_predict_batch(predictor: BasePredictor) -> bool:
+    """Whether the predictor's class, or a parent of it, overrides predict_batch."""
+    return type(predictor).predict_batch is not BasePredictor.predict_batch
+
+
+async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List[Any]:
+    """Predict a batch with predict_batch, or by looping over predict.
+
+    A predict_batch override, def or async def, gets the whole list in one call
+    and must return a list with one result per input.
+    Without one, predict is called once per input, in order, with the input's
+    fields as keyword arguments, as the single-item handler does. Each input is
+    a pydantic model of predict's parameters or a mapping of them; a mapping is
+    validated with predict's request model first, so it gets the same
+    validation, coercion and defaults as a single-item request. Every input is
+    validated before predict runs on any of them. A def predict
+    or override runs in a worker thread, so it does not block the event loop;
+    whatever it returns that is awaitable is awaited.
+    """
+    inputs = list(inputs)
+    if overrides_predict_batch(predictor):
+        results = await _call(predictor.predict_batch, inputs)
+        if not isinstance(results, list) or len(results) != len(inputs):
+            raise ValueError(
+                f"{type(predictor).__name__}.predict_batch must return a list "
+                f"with one result per input: got {_describe(results)} for "
+                f"{len(inputs)} inputs"
+            )
+        return results
+
+    all_kwargs = [_predict_kwargs(item, type(predictor)) for item in inputs]
+    return [await _call(predictor.predict, **kwargs) for kwargs in all_kwargs]
+
+
+async def _call(function: Callable, /, *args: Any, **kwargs: Any) -> Any:
+    if inspect.iscoroutinefunction(function):
+        result = await function(*args, **kwargs)
+    else:
+        result = await asyncio.to_thread(function, *args, **kwargs)
+    if inspect.isawaitable(result):
+        result = await result
+    return result
+
+
+def _describe(results: Any) -> str:
+    if isinstance(results, list):
+        return f"{len(results)} results"
+    return type(results).__name__
+
+
+def _predict_kwargs(item: Any, predictor_class: type) -> Dict[str, Any]:
+    if not hasattr(item, "model_dump") and not hasattr(item, "dict"):
+        item = _predict_request_model(predictor_class)(**item)
+    dump = getattr(item, "model_dump", None) or item.dict
+    return dump()
+
+
+@functools.lru_cache(maxsize=None)
+def _predict_request_model(predictor_class: type) -> Any:
+    # predict bound to the class: its signature and hints without self.
+    predict = types.MethodType(predictor_class.predict, predictor_class)
+    _, request_model = create_request_model(
+        f"predict:{predictor_class.__name__}", predict
+    )
+    return request_model
 
 
 def _create_request_model(descriptor, original_handler, suffix, keep_constraints=False):
