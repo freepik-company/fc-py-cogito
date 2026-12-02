@@ -1,0 +1,139 @@
+import asyncio
+import unittest
+from typing import List
+
+from pydantic import BaseModel
+
+from cogito import BasePredictor
+from cogito.core.utils import (
+    create_request_model,
+    overrides_predict_batch,
+    run_predict_batch,
+)
+
+
+class Item(BaseModel):
+    text: str
+
+
+class Result(BaseModel):
+    length: int
+
+
+class SyncPredict(BasePredictor):
+    def __init__(self):
+        self.predict_calls = []
+
+    async def setup(self):
+        pass
+
+    def predict(self, text: str) -> Result:
+        self.predict_calls.append(text)
+        return Result(length=len(text))
+
+
+class AsyncPredict(SyncPredict):
+    async def predict(self, text: str) -> Result:
+        self.predict_calls.append(text)
+        await asyncio.sleep(0)
+        return Result(length=len(text))
+
+
+class SyncBatch(SyncPredict):
+    def __init__(self):
+        super().__init__()
+        self.batch_calls = []
+
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        self.batch_calls.append(inputs)
+        return [Result(length=len(item.text) * 10) for item in inputs]
+
+
+class AsyncBatch(SyncBatch):
+    async def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        self.batch_calls.append(inputs)
+        return [Result(length=len(item.text) * 10) for item in inputs]
+
+
+class InheritedBatch(SyncBatch):
+    pass
+
+
+class FailingPredict(SyncPredict):
+    def predict(self, text: str) -> Result:
+        if text == "boom":
+            raise ValueError("boom")
+        return super().predict(text)
+
+
+def run(predictor, inputs):
+    return asyncio.run(run_predict_batch(predictor, inputs))
+
+
+class TestOverridesPredictBatch(unittest.TestCase):
+    def test_predict_only_does_not_override(self):
+        self.assertFalse(overrides_predict_batch(SyncPredict()))
+        self.assertFalse(overrides_predict_batch(AsyncPredict()))
+
+    def test_sync_async_and_inherited_overrides_are_detected(self):
+        for predictor_class in (SyncBatch, AsyncBatch, InheritedBatch):
+            with self.subTest(predictor=predictor_class.__name__):
+                self.assertTrue(overrides_predict_batch(predictor_class()))
+
+
+class TestFallbackToPredict(unittest.TestCase):
+    def test_sync_predict_is_called_once_per_input_in_order(self):
+        predictor = SyncPredict()
+
+        results = run(predictor, [{"text": "abc"}, {"text": "a"}, {"text": "ab"}])
+
+        self.assertEqual(
+            results, [Result(length=3), Result(length=1), Result(length=2)]
+        )
+        self.assertEqual(predictor.predict_calls, ["abc", "a", "ab"])
+
+    def test_async_predict_is_awaited_once_per_input_in_order(self):
+        predictor = AsyncPredict()
+
+        results = run(predictor, [{"text": "abc"}, {"text": "a"}])
+
+        self.assertEqual(results, [Result(length=3), Result(length=1)])
+        self.assertEqual(predictor.predict_calls, ["abc", "a"])
+
+    def test_inputs_may_be_request_models(self):
+        predictor = SyncPredict()
+        _, request_model = create_request_model(
+            "predict:SyncPredict", predictor.predict
+        )
+
+        results = run(predictor, [request_model(text="abcd"), request_model(text="")])
+
+        self.assertEqual(results, [Result(length=4), Result(length=0)])
+
+    def test_empty_batch_calls_nothing(self):
+        predictor = SyncPredict()
+
+        self.assertEqual(run(predictor, []), [])
+        self.assertEqual(predictor.predict_calls, [])
+
+    def test_predict_error_propagates(self):
+        with self.assertRaisesRegex(ValueError, "boom"):
+            run(FailingPredict(), [{"text": "a"}, {"text": "boom"}])
+
+
+class TestPredictBatchOverride(unittest.TestCase):
+    def test_override_gets_the_whole_batch_and_predict_is_not_called(self):
+        for predictor_class in (SyncBatch, AsyncBatch, InheritedBatch):
+            with self.subTest(predictor=predictor_class.__name__):
+                predictor = predictor_class()
+                inputs = [Item(text="a"), Item(text="abc")]
+
+                results = run(predictor, inputs)
+
+                self.assertEqual(results, [Result(length=10), Result(length=30)])
+                self.assertEqual(predictor.batch_calls, [inputs])
+                self.assertEqual(predictor.predict_calls, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

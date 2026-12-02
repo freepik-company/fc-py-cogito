@@ -289,6 +289,42 @@ def _check_predict_batch_override(predict_batch):
         )
 
 
+def overrides_predict_batch(predictor: BasePredictor) -> bool:
+    """Whether the predictor's class, or a parent of it, overrides predict_batch."""
+    return type(predictor).predict_batch is not BasePredictor.predict_batch
+
+
+async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List[Any]:
+    """Predict a batch with predict_batch, or by looping over predict.
+
+    A predict_batch override, def or async def, gets the whole list in one call.
+    Without one, predict is called once per input, in order, with the input's
+    fields as keyword arguments, as the single-item handler does; each input is
+    a pydantic model of predict's parameters or a mapping of them. A def
+    predict or override runs on the caller's thread.
+    """
+    if overrides_predict_batch(predictor):
+        results = predictor.predict_batch(list(inputs))
+        if inspect.isawaitable(results):
+            results = await results
+        return results
+
+    is_async = inspect.iscoroutinefunction(predictor.predict)
+    results = []
+    for item in inputs:
+        result = predictor.predict(**_predict_kwargs(item))
+        results.append(await result if is_async else result)
+    return results
+
+
+def _predict_kwargs(item: Any) -> Dict[str, Any]:
+    if hasattr(item, "model_dump"):
+        return item.model_dump()
+    if hasattr(item, "dict"):
+        return item.dict()
+    return dict(item)
+
+
 def _create_request_model(descriptor, original_handler, suffix, keep_constraints=False):
     sig = signature(original_handler)
     type_hints = get_type_hints(original_handler, include_extras=keep_constraints)
