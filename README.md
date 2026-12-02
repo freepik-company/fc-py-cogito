@@ -538,6 +538,8 @@ How strictly the caps hold depends on the host:
 - **Without MPS** (degraded mode): the predictors are still placed, but the compute share is not enforced and the memory cap only applies to PyTorch's allocator (when `torch` is installed). Cogito logs `GPU limits are not enforced: CUDA MPS is not running (degraded mode)` once at startup, naming each affected predictor.
 - **MIG** (Multi-Instance GPU) placement, which would give each predictor full fault isolation, is not supported yet.
 
+On Kubernetes, the NVIDIA device plugin can run the MPS control daemon for you: see [Running Cogito on Kubernetes with the NVIDIA Device Plugin and CUDA MPS](docs/kubernetes-mps.md).
+
 A predictor that runs out of its memory cap gets a `PredictorOutOfMemoryError` (an HTTP 500 that names the predictor and its cap) without affecting the others: see [Degraded Mode and Out-of-Memory Errors](#degraded-mode-and-out-of-memory-errors). To check the caps on your GPU, see [Validating GPU Limits on a Real GPU](#validating-gpu-limits-on-a-real-gpu).
 
 ### Example: Two Predictors Sharing a GPU
