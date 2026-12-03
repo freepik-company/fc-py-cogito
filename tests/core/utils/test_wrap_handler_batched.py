@@ -14,7 +14,13 @@ from pydantic import BaseModel, Field
 from cogito import BasePredictor
 from cogito.api.responses import ResultResponse
 from cogito.core.batcher import Batcher
-from cogito.core.exceptions import BadRequestError, NoThreadsAvailableError
+from cogito.core.exceptions import (
+    BadRequestError,
+    NoThreadsAvailableError,
+    WorkerPredictionError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
 from cogito.core.utils import run_predict_batch, wrap_handler
 
 TIMEOUT = 5
@@ -261,17 +267,72 @@ def test_an_invalid_batch_item_fails_its_own_request_only():
     assert predictor.batch_calls == [[LengthCappedItem(text="ok")]]
 
 
-def test_a_closed_batcher_is_answered_with_an_error_response():
+def test_a_closed_batcher_is_answered_as_an_unavailable_worker():
     handler, batcher = _batched(SyncBatch(), max_batch_size=1, max_wait_ms=0)
 
     async def main():
         await batcher.aclose()
         return await _call_all(handler, ["a"])
 
-    [response] = asyncio.run(main())
+    with pytest.raises(WorkerUnavailableError, match="The batcher is closed"):
+        asyncio.run(main())
 
-    assert response.status_code == 500
-    assert json.loads(response.body)["message"] == "The batcher is closed"
+
+def test_a_failed_batch_gives_each_request_the_same_traceback():
+    class Raises(SyncBatch):
+        def predict_batch(self, inputs: List[Item]) -> List[Result]:
+            raise ValueError("the whole batch failed")
+
+    handler, _ = _batched(Raises(), max_batch_size=3, config=_config(True))
+
+    responses = asyncio.run(_call_all(handler, ["a", "b", "c"]))
+
+    bodies = [json.loads(response.body) for response in responses]
+    assert {body["message"] for body in bodies} == {"the whole batch failed"}
+    # The shared cause is not raised once per request: its traceback does not
+    # grow with the frames of the other requests.
+    tracebacks = {body["traceback"] for body in bodies}
+    assert len(tracebacks) == 1
+    [only] = tracebacks
+    assert "in predict_batch" in only
+    assert "in handler" not in only
+
+
+def test_a_handled_batch_failure_is_raised_as_a_copy_per_request():
+    class TimesOut(SyncBatch):
+        def predict_batch(self, inputs: List[Item]) -> List[Result]:
+            raise WorkerTimeoutError("TimesOut", 2)
+
+    handler, _ = _batched(TimesOut(), max_batch_size=2)
+
+    async def main():
+        return await asyncio.wait_for(
+            asyncio.gather(
+                *(handler(_request(handler, t)) for t in "ab"),
+                return_exceptions=True,
+            ),
+            TIMEOUT,
+        )
+
+    first, second = asyncio.run(main())
+
+    assert type(first) is type(second) is WorkerTimeoutError
+    assert first is not second
+    assert first.__cause__ is second.__cause__
+    assert (first.predictor, first.timeout, str(first)) == (
+        second.predictor,
+        second.timeout,
+        str(second),
+    )
+
+
+def test_an_item_model_predict_cannot_build_fails_at_startup():
+    class Mismatched(SyncBatch):
+        def predict_batch(self, inputs: List[Result]) -> List[Result]:
+            return inputs
+
+    with pytest.raises(TypeError, match=r"\(Result\) require length, which predict"):
+        _batched(Mismatched())
 
 
 def test_without_a_batcher_the_handler_is_unchanged():
@@ -333,3 +394,114 @@ def test_a_full_batch_queue_is_raised_for_the_429_handler():
             await asyncio.wait_for(asyncio.gather(*held), TIMEOUT)
 
     asyncio.run(main())
+
+
+class DuckPredict:
+    """A predictor that does not inherit from BasePredictor."""
+
+    def __init__(self):
+        self.predict_calls = []
+
+    def setup(self):
+        pass
+
+    def predict(self, text: str) -> Result:
+        self.predict_calls.append(text)
+        return Result(length=len(text))
+
+
+class DuckBatch(DuckPredict):
+    def __init__(self):
+        super().__init__()
+        self.batch_calls = []
+
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        self.batch_calls.append(inputs)
+        return [Result(length=len(item.text) * 10) for item in inputs]
+
+
+def test_a_duck_typed_predictor_without_predict_batch_loops_over_predict():
+    predictor = DuckPredict()
+    handler, _ = _batched(predictor, max_batch_size=2)
+
+    responses = asyncio.run(_call_all(handler, ["a", "bb"]))
+
+    assert [r.result.length for r in responses] == [1, 2]
+    assert predictor.predict_calls == ["a", "bb"]
+
+
+def test_a_duck_typed_predict_batch_gets_validated_items():
+    predictor = DuckBatch()
+    handler, _ = _batched(predictor, max_batch_size=2)
+
+    responses = asyncio.run(_call_all(handler, ["a", "bb"]))
+
+    assert [r.result.length for r in responses] == [10, 20]
+    [batch] = predictor.batch_calls
+    assert batch == [Item(text="a"), Item(text="bb")]
+    assert all(type(item) is Item for item in batch)
+
+
+@pytest.mark.parametrize("predictor_class", ["base", "duck"])
+def test_a_predict_batch_not_taking_a_list_of_models_fails_at_startup(
+    predictor_class,
+):
+    base = SyncPredict if predictor_class == "base" else DuckPredict
+
+    class Strings(base):
+        def predict_batch(self, inputs: List[str]) -> List[Result]:
+            return [Result(length=len(item)) for item in inputs]
+
+    with pytest.raises(TypeError, match=r"must take a list of a pydantic model"):
+        _batched(Strings())
+
+
+@pytest.mark.parametrize("return_traceback", [False, True])
+def test_a_worker_prediction_error_keeps_its_message_and_traceback(return_traceback):
+    class WorkerFails(SyncBatch):
+        def predict_batch(self, inputs: List[Item]) -> List[Result]:
+            return [
+                WorkerPredictionError("remote", "boom", "Traceback: in the worker")
+                for _ in inputs
+            ]
+
+    handler, _ = _batched(
+        WorkerFails(), max_batch_size=1, max_wait_ms=0, config=_config(return_traceback)
+    )
+
+    [response] = asyncio.run(_call_all(handler, ["a"]))
+
+    assert response.status_code == 500
+    body = json.loads(response.body)
+    assert body["message"] == "boom"
+    assert body.get("traceback") == (
+        "Traceback: in the worker" if return_traceback else None
+    )
+
+
+def test_a_batch_rejected_by_predict_batch_does_not_echo_its_message():
+    class RejectsBatch(SyncBatch):
+        def predict_batch(self, inputs: List[Item]) -> List[Result]:
+            raise BadRequestError(f"invalid input: {inputs[0].text}")
+
+    handler, _ = _batched(RejectsBatch(), max_batch_size=3, config=_config(True))
+
+    responses = asyncio.run(_call_all(handler, ["secret-a", "b", "c"]))
+
+    for response in responses:
+        assert response.status_code == 500
+        body = json.loads(response.body)
+        assert "secret-a" not in json.dumps(body)
+        assert "whole batch" in body["message"]
+        assert body.get("traceback") is None
+
+
+def test_predict_parameters_the_item_lacks_are_warned_at_startup(caplog):
+    class DropsTimes(SyncBatch):
+        def predict(self, text: str, times: int = 1) -> Result:
+            return Result(length=len(text) * times)
+
+    with caplog.at_level("WARNING"):
+        _batched(DropsTimes())
+
+    assert "predict takes times, which the items of predict_batch (Item)" in caplog.text

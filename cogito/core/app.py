@@ -26,6 +26,7 @@ from cogito.api.responses import (
 )
 from cogito.core.batcher import Batcher
 from cogito.core.config import ConfigFile
+from cogito.core.config.v2.base import CogitoConfig as CogitoConfigV2
 from cogito.core.config.v2.batching import BatchingConfig
 from cogito.core.config.v2.route import RouteConfig
 from cogito.core.exceptioin_handlers import (
@@ -209,8 +210,22 @@ class Application:
             self.config, is_async=inspect.iscoroutinefunction(model.predict)
         )
 
-        predictors = getattr(self.config.cogito, "get_predictors", None) or []
-        batching = _enabled_batching(predictors[0]) if len(predictors) == 1 else None
+        # Only config v2 declares predictors, and batching with them.
+        predictors = (
+            self.config.cogito.get_predictors
+            if isinstance(self.config.cogito, CogitoConfigV2)
+            else []
+        )
+        batching = None
+        for predictor in predictors:
+            if _enabled_batching(predictor) is None:
+                continue
+            if len(predictors) != 1:
+                raise ValueError(
+                    f"predictor '{predictor.name}' enables batching, which is "
+                    "only supported for a single predictor run in process"
+                )
+            batching = _enabled_batching(predictor)
         if batching is not None:
             missing = [
                 field
@@ -226,6 +241,11 @@ class Application:
                 functools.partial(run_predict_batch, model),
                 max_batch_size=batching.max_batch_size,
                 max_wait_ms=batching.max_wait_ms,
+                # The batched handler does not take the server.threads
+                # semaphore: server.threads bounds the requests waiting for a
+                # batch instead, beyond the one being filled. A request past
+                # that bound is answered with 429.
+                max_queue_size=self.config.cogito.get_server_threads,
             )
 
         handler = wrap_handler(

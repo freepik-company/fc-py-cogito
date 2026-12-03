@@ -916,6 +916,7 @@ def test_each_application_exports_only_its_own_gpu_gauges(
 
 BATCH_PREDICTOR = textwrap.dedent(
     """
+    import threading
     from typing import List
 
     from pydantic import BaseModel
@@ -939,6 +940,14 @@ BATCH_PREDICTOR = textwrap.dedent(
         def predict_batch(self, inputs: List[Item]) -> List[int]:
             Predictor.batches.append([item.value for item in inputs])
             return [item.value * 3 for item in inputs]
+
+
+    class BlockingPredictor(Predictor):
+        release = threading.Event()
+
+        def predict_batch(self, inputs: List[Item]) -> List[int]:
+            BlockingPredictor.release.wait(5)
+            return [item.value for item in inputs]
     """
 )
 
@@ -1051,3 +1060,60 @@ def test_batching_in_worker_mode_is_not_supported_yet(
 
     with pytest.raises(ValueError, match="not supported yet .*issues/243"):
         Application(config_path)
+
+
+def test_a_full_batch_queue_is_answered_with_429(tmp_path, batch_predictor, no_workers):
+    # threads: 3 in the config: one batch of 1 plus 3 queued are in flight.
+    config_path = write_v2_config(
+        tmp_path,
+        "batching: {enabled: true, max_batch_size: 1, max_wait_ms: 0}",
+        module="cogito_app_batch_predictor",
+    )
+    config_path_text = (
+        open(config_path).read().replace(":Predictor", ":BlockingPredictor")
+    )
+    open(config_path, "w").write(config_path_text)
+    application = Application(config_path)
+    module = sys.modules["cogito_app_batch_predictor"]
+
+    async def main():
+        async with application.app.router.lifespan_context(application.app):
+            held = [
+                asyncio.ensure_future(
+                    post(application.app, "/v1/echo", {"value": value})
+                )
+                for value in range(4)
+            ]
+            while application._batcher._in_flight < 4:
+                await asyncio.sleep(0.01)
+            rejected = await post(application.app, "/v1/echo", {"value": 9})
+            module.BlockingPredictor.release.set()
+            served = await asyncio.wait_for(asyncio.gather(*held), 5)
+        return rejected, served
+
+    (rejected_status, rejected_body), served = asyncio.run(main())
+
+    assert rejected_status == 429
+    assert [status for status, _ in served] == [200, 200, 200, 200]
+
+
+def test_a_duck_typed_predictor_is_batched_over_predict(
+    tmp_path, echo_predictor, no_workers
+):
+    # ECHO_PREDICTOR does not inherit from BasePredictor nor define predict_batch.
+    application = Application(
+        write_v2_config(
+            tmp_path, "batching: {enabled: true, max_batch_size: 2, max_wait_ms: 10}"
+        )
+    )
+
+    async def main():
+        async with application.app.router.lifespan_context(application.app):
+            return await asyncio.gather(
+                *(post(application.app, "/v1/echo", {"value": v}) for v in (1, 2))
+            )
+
+    responses = asyncio.run(main())
+
+    assert [status for status, _ in responses] == [200, 200]
+    assert [json.loads(body)["result"] for _, body in responses] == [2, 4]
