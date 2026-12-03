@@ -150,9 +150,13 @@ def capacities(application):
     predictors = {p.name: p for p in application.config.cogito.get_predictors}
     plain = predictor_threads(application.config, predictors["plain"])
     batching = predictor_batching(predictors["batched"])
-    queue = getattr(batching, "max_queue_size", None) or max(
-        predictor_threads(application.config, predictors["batched"]),
-        batching.max_batch_size,
+    queue = (
+        batching.max_queue_size
+        if batching.max_queue_size is not None
+        else max(
+            predictor_threads(application.config, predictors["batched"]),
+            batching.max_batch_size,
+        )
     )
     return plain, batching.max_batch_size + queue, batching.max_batch_size
 
