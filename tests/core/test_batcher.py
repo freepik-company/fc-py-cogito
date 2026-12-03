@@ -1010,3 +1010,22 @@ def test_an_on_batch_that_raises_fails_no_batch():
 
     assert asyncio.run(main()) == [0, 2, 4, 6]
     assert predictor.batches == [[0, 1], [2, 3]]
+
+
+def test_an_on_batch_that_raises_cancelled_error_cancels_nothing():
+    predictor = FakeAsyncPredictor()
+
+    def on_batch(waits):
+        raise asyncio.CancelledError()
+
+    async def main():
+        async with Batcher(
+            predictor.predict_batch,
+            max_batch_size=2,
+            max_wait_ms=600_000,
+            on_batch=on_batch,
+        ) as batcher:
+            return await _submit_all(batcher, range(4))
+
+    assert asyncio.run(main()) == [0, 2, 4, 6]
+    assert predictor.batches == [[0, 1], [2, 3]]

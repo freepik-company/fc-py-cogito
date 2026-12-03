@@ -304,7 +304,8 @@ class Batcher:
         now = asyncio.get_running_loop().time()
         try:
             self._on_batch([now - submitted for _, _, submitted in batch])
-        except Exception:
+        except (Exception, asyncio.CancelledError):
+            # A CancelledError of its own must not cancel the consumer.
             _logger.warning(
                 "on_batch raised for a batch of %d", len(batch), exc_info=True
             )

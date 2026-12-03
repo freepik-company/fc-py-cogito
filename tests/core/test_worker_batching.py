@@ -887,3 +887,46 @@ def test_a_malformed_batch_report_is_dropped_and_the_worker_keeps_serving(
     assert not injected
     wait_until(lambda: len(recorded_batches) == 2)
     assert [predictor for predictor, _ in recorded_batches] == ["batched", "batched"]
+
+
+def test_batch_reports_are_dropped_while_the_pipe_is_backed_up():
+    import threading
+
+    from cogito.core.worker import _BatchMetricsSender
+
+    release = threading.Event()
+    sent = []
+
+    def reply(payload):
+        release.wait(30)
+        sent.append(json.loads(payload))
+
+    sender = _BatchMetricsSender(reply, "test-metrics")
+    # One report blocks in reply(), MAX_PENDING wait, the rest are dropped at once.
+    for _ in range(sender.MAX_PENDING + 10):
+        sender.send([0.001])
+    release.set()
+    sender.close(timeout=30)
+
+    assert len(sent) <= sender.MAX_PENDING + 1
+    assert len(sent) >= sender.MAX_PENDING
+    assert sent[0] == {"type": "batch_metrics", "queue_waits": [0.001]}
+
+
+def test_a_failed_batch_report_send_does_not_stop_the_sender():
+    from cogito.core.worker import _BatchMetricsSender
+
+    sent = []
+
+    def reply(payload):
+        if not sent:
+            sent.append(None)
+            raise RuntimeError("pipe trouble")
+        sent.append(json.loads(payload)["queue_waits"])
+
+    sender = _BatchMetricsSender(reply, "test-metrics")
+    sender.send([1.0])
+    sender.send([2.0])
+    sender.close(timeout=30)
+
+    assert sent == [None, [2.0]]

@@ -30,23 +30,27 @@ BATCH_QUEUE_WAIT_MS_BUCKETS = (
     10000,
 )
 
+_METER_NAME = "cogito.metrics"
+
 _exporter = PrometheusMetricReader()
 _meter_provider = MeterProvider(
     metric_readers=[_exporter],
     views=[
         View(
             instrument_name="batch_size",
+            meter_name=_METER_NAME,
             aggregation=ExplicitBucketHistogramAggregation(BATCH_SIZE_BUCKETS),
         ),
         View(
             instrument_name="batch_queue_wait",
+            meter_name=_METER_NAME,
             aggregation=ExplicitBucketHistogramAggregation(BATCH_QUEUE_WAIT_MS_BUCKETS),
         ),
     ],
 )
 metrics.set_meter_provider(_meter_provider)
 
-_meter = metrics.get_meter("cogito.metrics")
+_meter = metrics.get_meter(_METER_NAME)
 
 request_histogram = _meter.create_histogram(
     name="request_histogram", description="Number of requests", unit="1"
