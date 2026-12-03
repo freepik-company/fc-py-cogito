@@ -97,6 +97,8 @@ BATCH_PREDICTORS = {
                         results.append(BadRequestError("value must not be -1"))
                     elif value == -2:
                         results.append(RuntimeError("item exploded"))
+                    elif value == -8:
+                        results.append(ValueError())
                     elif value == -7:
                         results.append(
                             WorkerPredictionError("remote", "boom", "remote traceback")
@@ -110,7 +112,7 @@ BATCH_PREDICTORS = {
     "cogito_batching_items_predictor": """
         from typing import List
 
-        from pydantic import BaseModel, Field, field_validator
+        from pydantic import BaseModel, ConfigDict, Field, field_validator
 
         from cogito import BasePredictor
 
@@ -153,6 +155,23 @@ BATCH_PREDICTORS = {
             @classmethod
             def add_prefix(cls, value):
                 return f"x-{value}"
+
+
+        class ForbidItem(BaseModel):
+            model_config = ConfigDict(extra="forbid")
+
+            prompt: str
+
+
+        class ForbidPredictor(BasePredictor):
+            def setup(self):
+                pass
+
+            def predict(self, prompt: str, seed: int) -> str:
+                return prompt
+
+            def predict_batch(self, items: List[ForbidItem]) -> List[str]:
+                return [item.prompt for item in items]
 
 
         class PrefixPredictor(BasePredictor):
@@ -209,7 +228,7 @@ BATCH_PREDICTORS = {
         import time
         from typing import List
 
-        from pydantic import BaseModel
+        from pydantic import BaseModel, field_serializer
 
         import torch
         from cogito import BasePredictor
@@ -233,6 +252,24 @@ BATCH_PREDICTORS = {
                     torch.state["faulted"] = True
                     raise RuntimeError(torch.FAULT)
                 return [False for _ in items]
+
+
+        class Result(BaseModel):
+            fault: bool
+
+            @field_serializer("fault")
+            def read_from_the_gpu(self, fault):
+                # As reading a result off a faulted GPU while encoding it.
+                if fault:
+                    torch.state["faulted"] = True
+                    raise RuntimeError(torch.FAULT)
+                return fault
+
+
+        class EncodingFaultPredictor(Predictor):
+            def predict_batch(self, items: List[Item]) -> List[Result]:
+                time.sleep(max(item.delay for item in items))
+                return [Result(fault=item.fault) for item in items]
     """,
     "torch": """
         # A stand-in for torch whose CUDA context a fault breaks: as with a real
@@ -522,6 +559,8 @@ def test_an_unavailable_worker_that_fails_the_batch_reaches_each_request_as_503(
         ("ExcludedPredictor", {"prompt": "cat", "secret": "s3cret"}, "cat:s3cret"),
         # Validated once: a second validation would give "x-x-cat".
         ("PrefixPredictor", {"prompt": "cat"}, "x-cat"),
+        # The item forbids extra fields: seed is dropped before building it.
+        ("ForbidPredictor", {"prompt": "cat", "seed": 7}, "cat"),
     ],
 )
 def test_the_item_is_validated_once_from_the_request_inputs(
@@ -670,6 +709,60 @@ def test_a_fatal_gpu_fault_exits_even_when_every_request_of_the_batch_gave_up(
     assert [type(error) for error in errors] == [WorkerTimeoutError] * 2
     wait_until(lambda: not worker.process.is_alive())
     assert worker.process.exitcode == GPU_FAULT_EXIT_CODE
+
+
+def test_a_fatal_gpu_fault_while_encoding_a_result_answers_the_batch_then_exits(
+    batch_predictors_path, workers
+):
+    worker = start(
+        workers,
+        "cogito_batching_gpu_predictor",
+        "EncodingFaultPredictor",
+        max_batch_size=3,
+        max_wait_ms=60000,
+    )
+    faults = count_gpu_fault_messages(worker)
+
+    errors = predict_all(worker, [{"fault": True}, {}, {}])
+
+    for error in errors:
+        assert type(error) is GPUFaultError
+        assert "illegal memory access" in str(error)
+    wait_until(lambda: not worker.process.is_alive())
+    assert worker.process.exitcode == GPU_FAULT_EXIT_CODE
+    assert len(faults) == 1
+
+
+def test_a_fatal_gpu_fault_while_encoding_exits_even_when_every_request_gave_up(
+    batch_predictors_path, workers
+):
+    worker = start(
+        workers,
+        "cogito_batching_gpu_predictor",
+        "EncodingFaultPredictor",
+        max_batch_size=2,
+        max_wait_ms=60000,
+    )
+
+    errors = predict_all(
+        worker, [{"fault": True, "delay": 1.0}, {"delay": 1.0}], timeout=0.3
+    )
+
+    assert [type(error) for error in errors] == [WorkerTimeoutError] * 2
+    wait_until(lambda: not worker.process.is_alive())
+    assert worker.process.exitcode == GPU_FAULT_EXIT_CODE
+
+
+def test_an_item_error_without_a_message_names_its_type(batch_predictors_path, workers):
+    worker = start(
+        workers, "cogito_batching_predictor", max_batch_size=2, max_wait_ms=60000
+    )
+
+    [error, result] = predict_all(worker, [{"value": -8}, {"value": 1}])
+
+    assert type(error) is WorkerPredictionError
+    assert error.message == "ValueError"
+    assert result["value"] == 1
 
 
 def test_a_predict_batch_with_the_wrong_hint_names_the_class():

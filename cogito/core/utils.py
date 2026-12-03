@@ -35,7 +35,7 @@ except ImportError:
     from pydantic.fields import Field
 
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, BaseModel, ValidationError
 from pydantic import Field as PydanticField
 from pydantic import create_model
 
@@ -405,7 +405,7 @@ def _batched_handler(
         item = input
         if item_model is not None:
             try:
-                item = item_model(**dict_input)
+                item = item_model(**batch_item_inputs(item_model, dict_input))
             except ValidationError as e:
                 raise RequestValidationError(e.errors(), body=dict_input) from e
 
@@ -473,6 +473,26 @@ def _copy_error(error: Exception) -> Exception:
     copy.__dict__.update(error.__dict__)
     copy.args = error.args
     return copy
+
+
+def batch_item_inputs(item_model: type, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """The inputs of predict that build the item of predict_batch.
+
+    Only the inputs named after an item field, or after one of its aliases, are
+    kept: a predict parameter that the item lacks is dropped, so an item model
+    that forbids extra fields still accepts every request.
+    """
+    names = set()
+    for name, field in item_model.model_fields.items():
+        names.add(name)
+        for alias in (field.alias, field.validation_alias):
+            if isinstance(alias, str):
+                names.add(alias)
+            elif isinstance(alias, AliasChoices):
+                names.update(
+                    choice for choice in alias.choices if isinstance(choice, str)
+                )
+    return {name: value for name, value in inputs.items() if name in names}
 
 
 def check_batch_item_model(item_model: type, input_model: type) -> None:

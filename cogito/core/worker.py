@@ -48,7 +48,12 @@ from cogito.core.exceptions import (
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
-from cogito.core.utils import batch_item_model, run_predict_batch
+from cogito.core.utils import (
+    _error_message,
+    batch_item_inputs,
+    batch_item_model,
+    run_predict_batch,
+)
 from cogito.gpu import (
     DEFAULT_MPS_PIPE_DIRECTORY,
     GPU_MEMORY_LIMIT_ENV,
@@ -812,16 +817,24 @@ async def _run_batch(
 ) -> List[Any]:
     """
     The batch callable of a batching worker: entries are the (request id, item)
-    of the requests of the batch, and it returns run_predict_batch's results.
+    of the requests of the batch, and it returns the response of each, its
+    result encoded or its own error.
 
     A fatal GPU fault is handled here, whether or not any request of the batch
     still waits for its response: every request of the batch is answered with
     the fault, then the worker sends GPU_FAULT_MESSAGE and exits, once (see
-    _exit_after_gpu_fault). Batches run one at a time, so nothing else answers
-    or exits meanwhile. The gateway drops the responses of requests it gave up.
+    _exit_after_gpu_fault). That covers a fault raised while encoding a result,
+    which is why the results are encoded here and not by each request. Batches
+    run one at a time, so nothing else answers or exits meanwhile, and no other
+    batch runs on the broken CUDA context. The gateway drops the responses of
+    requests it gave up.
     """
     try:
-        return await run_predict_batch(predictor, [item for _, item in entries])
+        results = await run_predict_batch(predictor, [item for _, item in entries])
+        return [
+            _item_response(type(predictor).__name__, request_id, result)
+            for (request_id, _), result in zip(entries, results)
+        ]
     except GPUFaultError as fault:
         original = fault.__cause__
         message = str(original) if original is not None else fault.detail
@@ -869,7 +882,11 @@ async def _predict_batched(
         # predict_batch override is built once, from predict's inputs, as in
         # process: the gateway only checked it to answer 422 early. Without one,
         # predict gets the inputs the gateway validated, as they are.
-        item = _ForwardedInputs(inputs) if item_model is None else item_model(**inputs)
+        item = (
+            _ForwardedInputs(inputs)
+            if item_model is None
+            else item_model(**batch_item_inputs(item_model, inputs))
+        )
         result = await batcher.submit((request_id, item))
     except asyncio.CancelledError:
         # The gateway gave up on it: nobody waits for a response.
@@ -885,11 +902,8 @@ async def _predict_batched(
     except BaseException as e:
         response = _error_response(request_id, e)
     else:
-        if isinstance(result, Exception):
-            # An item that failed on its own.
-            response = _item_error_response(request_id, result)
-        else:
-            response = _ok_response(request_id, result)
+        # Built by _run_batch: the result encoded, or the item's own error.
+        response = result
     try:
         payload = json.dumps(response)
     except (TypeError, ValueError) as e:
@@ -916,10 +930,19 @@ class _ForwardedInputs:
         return dict(self._inputs)
 
 
-def _ok_response(request_id: str, result: Any) -> Dict[str, Any]:
+def _item_response(name: str, request_id: str, result: Any) -> Dict[str, Any]:
+    """
+    The response of one request of a batch that ran: its result, encoded, or
+    the error of its own item. A fatal CUDA error confirmed on the context while
+    encoding the result is raised as a GPUFaultError, for _run_batch.
+    """
+    if isinstance(result, Exception):
+        return _item_error_response(request_id, result)
     try:
         result = jsonable_encoder(result)
     except Exception as e:
+        if is_fatal_gpu_error(e) and cuda_context_faulted():
+            raise GPUFaultError(name, f"fatal GPU fault: {_error_message(e)}") from e
         error = _error_response(request_id, e)
         error["message"] = f"Unable to serialise the prediction result: {e}"
         return error
@@ -933,6 +956,8 @@ def _item_error_response(request_id: str, error: Exception) -> Dict[str, Any]:
     handler answers it.
     """
     response = _error_response(request_id, error)
+    # As the in-process batched handler: an empty message names the error type.
+    response["message"] = response["message"] or _error_message(error)
     if type(error) is WorkerPredictionError:
         response["message"] = error.message
         response["traceback"] = error.traceback or ""

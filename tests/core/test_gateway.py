@@ -9,13 +9,13 @@ from typing import List
 
 import pytest
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
 
 from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2 import CogitoConfig
 from cogito.core.exceptions import AllocationError
 from cogito.core.gateway import build_worker_specs, forward_to_worker
-from cogito.core.utils import batch_item_model
+from cogito.core.utils import batch_item_inputs, batch_item_model
 from cogito.gpu import GPUDevice, GPUInventory, MIGDevice
 
 GB = 1024**3
@@ -405,10 +405,18 @@ class PrefixItem(BaseModel):
         return f"x-{value}"
 
 
+class ForbidItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str
+
+
 @pytest.mark.parametrize(
     "item_model, inputs",
     [
         (AliasItem, {"v": 3}),
+        # The check drops what the item lacks, but the worker still gets it.
+        (ForbidItem, {"prompt": "cat", "seed": 7}),
         (ExcludedItem, {"prompt": "cat", "secret": "s3cret"}),
         (PrefixItem, {"prompt": "cat"}),
     ],
@@ -421,3 +429,20 @@ def test_a_batched_forward_sends_the_original_inputs(item_model, inputs):
 
     assert asyncio.run(forward(**inputs)) == "done"
     assert worker.inputs == inputs
+
+
+class AliasedItem(BaseModel):
+    name: str
+    value: int = Field(0, alias="v")
+    seed: int = Field(0, validation_alias=AliasChoices("seed_value", "s"))
+
+
+def test_batch_item_inputs_keeps_the_item_fields_and_their_aliases():
+    inputs = {"name": "a", "v": 1, "s": 2, "seed_value": 3, "extra": 4}
+
+    assert batch_item_inputs(AliasedItem, inputs) == {
+        "name": "a",
+        "v": 1,
+        "s": 2,
+        "seed_value": 3,
+    }

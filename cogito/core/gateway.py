@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2.batching import BatchingConfig
 from cogito.core.exceptions import AllocationError
+from cogito.core.utils import batch_item_inputs
 from cogito.core.worker import WorkerSpec
 from cogito.gpu import MPS_PIPE_DIRECTORY_ENV, GPUInventory, gpu_inventory
 from cogito.scheduler import allocate
@@ -226,7 +227,7 @@ def forward_to_worker(
     async def forward(**inputs: Any) -> Any:
         if item_model is not None:
             try:
-                item_model(**inputs)
+                item_model(**batch_item_inputs(item_model, inputs))
             except ValidationError as e:
                 raise RequestValidationError(e.errors(), body=inputs) from e
         return await supervisor[name].predict(inputs)

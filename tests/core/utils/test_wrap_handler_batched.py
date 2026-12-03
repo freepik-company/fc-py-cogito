@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from cogito import BasePredictor
 from cogito.api.responses import ResultResponse
@@ -505,6 +505,36 @@ def test_predict_parameters_the_item_lacks_are_warned_at_startup(caplog):
         _batched(DropsTimes())
 
     assert "predict takes times, which the items of predict_batch (Item)" in caplog.text
+
+
+class ForbidItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+
+
+def test_a_predict_parameter_the_item_lacks_is_dropped_before_building_it():
+    # The item forbids extra fields: times must not reach it.
+    class ForbidBatch(SyncPredict):
+        def __init__(self):
+            super().__init__()
+            self.batch_calls = []
+
+        def predict(self, text: str, times: int = 1) -> Result:
+            return Result(length=len(text) * times)
+
+        def predict_batch(self, inputs: List[ForbidItem]) -> List[Result]:
+            self.batch_calls.append(inputs)
+            return [Result(length=len(item.text)) for item in inputs]
+
+    predictor = ForbidBatch()
+    handler, _ = _batched(predictor, max_batch_size=1)
+    request = handler.__annotations__["input"](text="ab", times=3)
+
+    response = asyncio.run(asyncio.wait_for(handler(request), TIMEOUT))
+
+    assert response.result.length == 2
+    assert predictor.batch_calls == [[ForbidItem(text="ab")]]
 
 
 def test_an_unexpected_batcher_error_is_not_answered_as_an_unavailable_worker(
