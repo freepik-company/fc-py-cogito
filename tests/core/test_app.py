@@ -1042,9 +1042,7 @@ def test_batching_enabled_without_its_limits_fails_at_startup(
         tmp_path, batching, module="cogito_app_batch_predictor"
     )
 
-    with pytest.raises(
-        ValueError, match=f"predictor 'echo' enables batching without {missing}$"
-    ):
+    with pytest.raises(ValueError, match=f"batching is enabled without {missing}"):
         Application(config_path)
 
 
