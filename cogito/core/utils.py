@@ -544,8 +544,11 @@ def batch_item_model(predictor: Any) -> Optional[type]:
         and issubclass(args[0], BaseModel)
     ):
         return args[0]
+    name = (
+        predictor.__name__ if isinstance(predictor, type) else type(predictor).__name__
+    )
     raise TypeError(
-        f"{type(predictor).__name__}.predict_batch must take a list of a pydantic "
+        f"{name}.predict_batch must take a list of a pydantic "
         f"model, e.g. List[Item], to batch requests: got {hint!r}"
     )
 

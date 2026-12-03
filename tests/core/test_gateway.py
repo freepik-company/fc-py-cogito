@@ -9,7 +9,7 @@ from typing import List
 
 import pytest
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2 import CogitoConfig
@@ -385,3 +385,39 @@ def test_a_batched_forward_validates_each_request_as_an_item():
     with pytest.raises(RequestValidationError):
         asyncio.run(forward(prompt="a long prompt", steps=2))
     assert worker.inputs is None
+
+
+class AliasItem(BaseModel):
+    value: int = Field(0, alias="v")
+
+
+class ExcludedItem(BaseModel):
+    prompt: str
+    secret: str = Field(exclude=True)
+
+
+class PrefixItem(BaseModel):
+    prompt: str
+
+    @field_validator("prompt", mode="before")
+    @classmethod
+    def add_prefix(cls, value):
+        return f"x-{value}"
+
+
+@pytest.mark.parametrize(
+    "item_model, inputs",
+    [
+        (AliasItem, {"v": 3}),
+        (ExcludedItem, {"prompt": "cat", "secret": "s3cret"}),
+        (PrefixItem, {"prompt": "cat"}),
+    ],
+)
+def test_a_batched_forward_sends_the_original_inputs(item_model, inputs):
+    # A dump of the validated item is not always valid input to the same model:
+    # the worker builds the item itself, once, from what the request sent.
+    worker = RecordingWorker()
+    forward = forward_to_worker({"sdxl": worker}, "sdxl", MethodPredictor, item_model)
+
+    assert asyncio.run(forward(**inputs)) == "done"
+    assert worker.inputs == inputs

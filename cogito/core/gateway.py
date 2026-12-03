@@ -219,9 +219,11 @@ def forward_to_worker(
     in-process.
 
     With item_model, the model of the items of predict_batch when the worker
-    batches the requests, the inputs are validated as one item first, as the
-    in-process batched route does: an invalid one raises RequestValidationError
-    (422) without reaching the worker.
+    batches the requests, the inputs are checked as one item first, so an
+    invalid one raises RequestValidationError (422) without reaching the
+    worker. The worker still gets the original inputs and builds the item from
+    them, once: a model dump is not always valid input to the same model
+    (aliases, excluded fields, validators that change the value).
     """
     predict = predictor_class.predict
     signature = inspect.signature(predict)
@@ -238,7 +240,7 @@ def forward_to_worker(
     async def forward(**inputs: Any) -> Any:
         if item_model is not None:
             try:
-                inputs = item_model(**inputs).model_dump()
+                item_model(**inputs)
             except ValidationError as e:
                 raise RequestValidationError(e.errors(), body=inputs) from e
         return await supervisor[name].predict(inputs)

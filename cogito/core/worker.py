@@ -40,6 +40,7 @@ from pydantic import BaseModel
 from cogito.core.batcher import Batcher, BatchError
 from cogito.core.exceptions import (
     BadRequestError,
+    BatcherClosedError,
     GPUFaultError,
     PredictorOutOfMemoryError,
     WorkerPredictionError,
@@ -325,12 +326,16 @@ def _worker_main(spec: WorkerSpec, env: Dict[str, str], conn: Connection) -> Non
         apply_memory_limit()
         predictor = _load_predictor(spec.class_path)
         stage = "setup"
-        # setup() runs before the worker reports ready. An async predictor sets up
-        # on the event loop its requests will run on, even with a sync setup(), as
+        # setup() runs before the worker reports ready. An async predictor, or a
+        # batching one (its predict_batch may be async), sets up on the event
+        # loop its requests will run on, even with a sync setup(), as
         # in-process: whatever setup() binds to the loop (sessions, clients) still
         # works in predict().
-        if inspect.iscoroutinefunction(predictor.setup) or (
-            inspect.iscoroutinefunction(predictor.predict)
+        if (
+            inspect.iscoroutinefunction(predictor.setup)
+            or inspect.iscoroutinefunction(predictor.predict)
+            # A batching worker serves every request on its event loop.
+            or spec.max_batch_size is not None
         ):
             event_loop = _EventLoopThread(f"cogito-worker-{spec.name}-loop")
             event_loop.run(_setup_on_loop(predictor))
@@ -744,12 +749,13 @@ def _serve_batched(
     per batch, as in process (see cogito.core.utils.run_predict_batch). Each
     request still gets its own response. A request cancelled before its batch
     runs takes no slot in it; one cancelled later gets no response. A stop
-    dispatches the queued requests first.
+    dispatches the queued requests first. A fatal GPU fault is handled by the
+    batch itself, see _run_batch.
     """
     if event_loop is None:
         event_loop = _EventLoopThread(f"cogito-worker-{spec.name}-loop")
     batcher = Batcher(
-        functools.partial(run_predict_batch, predictor),
+        functools.partial(_run_batch, predictor, reply),
         max_batch_size=spec.max_batch_size,
         max_wait_ms=spec.max_wait_ms,
     )
@@ -777,7 +783,7 @@ def _serve_batched(
                 continue
             if message.get("type") == PREDICT_MESSAGE:
                 job = asyncio.run_coroutine_threadsafe(
-                    _predict_batched(batcher, item_model, message, reply),
+                    _predict_batched(spec.name, batcher, item_model, message, reply),
                     event_loop.loop,
                 )
                 with running_lock:
@@ -799,7 +805,57 @@ def _serve_batched(
             event_loop.close()
 
 
+async def _run_batch(
+    predictor: Any,
+    reply: Callable[[str], None],
+    entries: List[Tuple[str, Any]],
+) -> List[Any]:
+    """
+    The batch callable of a batching worker: entries are the (request id, item)
+    of the requests of the batch, and it returns run_predict_batch's results.
+
+    A fatal GPU fault is handled here, whether or not any request of the batch
+    still waits for its response: every request of the batch is answered with
+    the fault, then the worker sends GPU_FAULT_MESSAGE and exits, once (see
+    _exit_after_gpu_fault). Batches run one at a time, so nothing else answers
+    or exits meanwhile. The gateway drops the responses of requests it gave up.
+    """
+    try:
+        return await run_predict_batch(predictor, [item for _, item in entries])
+    except GPUFaultError as fault:
+        original = fault.__cause__
+        message = str(original) if original is not None else fault.detail
+        payloads = [
+            json.dumps(
+                {
+                    "type": RESULT_MESSAGE,
+                    "id": request_id,
+                    "status": "error",
+                    "error_type": GPU_FAULT_ERROR_TYPE,
+                    "message": message,
+                    "traceback": "",
+                }
+            )
+            for request_id, _ in entries
+        ]
+        # Off the event loop. The batcher waits for this call, so no other batch
+        # runs on the broken CUDA context before the worker exits.
+        await asyncio.to_thread(_answer_and_exit_after_gpu_fault, reply, payloads)
+        raise
+
+
+def _answer_and_exit_after_gpu_fault(
+    reply: Callable[[str], None], payloads: List[str]
+) -> None:
+    try:
+        for payload in payloads:
+            reply(payload)
+    finally:
+        _exit_after_gpu_fault(reply)
+
+
 async def _predict_batched(
+    name: str,
     batcher: Batcher,
     item_model: Optional[type],
     message: Dict[str, Any],
@@ -807,24 +863,31 @@ async def _predict_batched(
 ) -> None:
     """Predict one request through batcher and send its response."""
     request_id = message["id"]
-    fatal = False
     try:
         inputs = message["inputs"]
-        # The gateway validated the item already; without a predict_batch
-        # override, run_predict_batch validates the inputs with predict's model.
-        item = inputs if item_model is None else item_model(**inputs)
-        result = await batcher.submit(item)
+        # Here, so an invalid one fails its own request only. The item of a
+        # predict_batch override is built once, from predict's inputs, as in
+        # process: the gateway only checked it to answer 422 early. Without one,
+        # predict gets the inputs the gateway validated, as they are.
+        item = _ForwardedInputs(inputs) if item_model is None else item_model(**inputs)
+        result = await batcher.submit((request_id, item))
     except asyncio.CancelledError:
         # The gateway gave up on it: nobody waits for a response.
         raise
     except BatchError as e:
-        response, fatal = _batch_failure_response(request_id, e)
+        response = _batch_failure_response(request_id, e)
+    except BatcherClosedError as e:
+        # The batcher is closed or stopped: the request may be retried, as in
+        # process.
+        response = _worker_unavailable_response(
+            request_id, WorkerUnavailableError(name, str(e))
+        )
     except BaseException as e:
         response = _error_response(request_id, e)
     else:
         if isinstance(result, Exception):
             # An item that failed on its own.
-            response = _error_response(request_id, result)
+            response = _item_error_response(request_id, result)
         else:
             response = _ok_response(request_id, result)
     try:
@@ -835,8 +898,22 @@ async def _predict_batched(
         payload = json.dumps(error)
     # Off the event loop: a send may block on a full pipe.
     await asyncio.to_thread(reply, payload)
-    if fatal:
-        await asyncio.to_thread(_exit_after_gpu_fault, reply)
+
+
+class _ForwardedInputs:
+    """
+    predict's inputs as the gateway validated and dumped them. run_predict_batch
+    takes their dump as predict's keyword arguments (see
+    cogito.core.utils._predict_kwargs), as the unbatched worker calls
+    predict(**inputs), instead of validating the dump again: a dump is not
+    always valid input to the same model (an aliased field of a nested model).
+    """
+
+    def __init__(self, inputs: Mapping[str, Any]):
+        self._inputs = inputs
+
+    def model_dump(self) -> Dict[str, Any]:
+        return dict(self._inputs)
 
 
 def _ok_response(request_id: str, result: Any) -> Dict[str, Any]:
@@ -849,21 +926,46 @@ def _ok_response(request_id: str, result: Any) -> Dict[str, Any]:
     return {"type": RESULT_MESSAGE, "id": request_id, "status": "ok", "result": result}
 
 
-def _batch_failure_response(
-    request_id: str, error: BatchError
-) -> Tuple[Dict[str, Any], bool]:
+def _item_error_response(request_id: str, error: Exception) -> Dict[str, Any]:
     """
-    The response of one request of a batch that failed as a whole, and whether
-    the batch hit a fatal GPU fault.
+    The response of an item that failed on its own. A WorkerPredictionError
+    keeps the predictor's own message and traceback, as the in-process batched
+    handler answers it.
+    """
+    response = _error_response(request_id, error)
+    if type(error) is WorkerPredictionError:
+        response["message"] = error.message
+        response["traceback"] = error.traceback or ""
+    return response
 
-    An out-of-memory error and a fatal GPU fault are answered as for a single
-    request, so the gateway raises PredictorOutOfMemoryError or GPUFaultError
-    and the worker exits after a GPU fault. So are a WorkerTimeoutError and a
+
+def _worker_unavailable_response(
+    request_id: str, error: WorkerUnavailableError
+) -> Dict[str, Any]:
+    return {
+        "type": RESULT_MESSAGE,
+        "id": request_id,
+        "status": "error",
+        "error_type": WORKER_UNAVAILABLE_ERROR_TYPE,
+        "message": str(error),
+        "traceback": "",
+        "predictor": error.predictor,
+        "detail": error.detail,
+    }
+
+
+def _batch_failure_response(request_id: str, error: BatchError) -> Dict[str, Any]:
+    """
+    The response of one request of a batch that failed as a whole.
+
+    An out-of-memory error is answered as for a single request, so the gateway
+    raises PredictorOutOfMemoryError. So are a WorkerTimeoutError and a
     WorkerUnavailableError, with their predictor and timeout or detail, so the
-    gateway raises them again for their own handlers (504, 503). Any other error gets a generic
-    message that names its type only, without its message or traceback, as in
-    process: they may quote the input of another request of the batch. The
-    batcher logged it once, with its traceback.
+    gateway raises them again for their own handlers (504, 503). A fatal GPU
+    fault never gets here: _run_batch answers it and exits. Any other error
+    gets a generic message that names its type only, without its message or
+    traceback, as in process: they may quote the input of another request of
+    the batch. The batcher logged it once, with its traceback.
     """
     cause = error.__cause__
     if isinstance(cause, PredictorOutOfMemoryError):
@@ -874,7 +976,7 @@ def _batch_failure_response(
             "error_type": OUT_OF_MEMORY_ERROR_TYPE,
             "message": cause.message,
             "traceback": cause.traceback or "",
-        }, False
+        }
     if isinstance(cause, WorkerTimeoutError):
         return {
             "type": RESULT_MESSAGE,
@@ -885,30 +987,9 @@ def _batch_failure_response(
             "traceback": "",
             "predictor": cause.predictor,
             "timeout": cause.timeout,
-        }, False
-    if isinstance(cause, WorkerUnavailableError) and not isinstance(
-        cause, GPUFaultError
-    ):
-        return {
-            "type": RESULT_MESSAGE,
-            "id": request_id,
-            "status": "error",
-            "error_type": WORKER_UNAVAILABLE_ERROR_TYPE,
-            "message": str(cause),
-            "traceback": "",
-            "predictor": cause.predictor,
-            "detail": cause.detail,
-        }, False
-    if isinstance(cause, GPUFaultError):
-        original = cause.__cause__
-        return {
-            "type": RESULT_MESSAGE,
-            "id": request_id,
-            "status": "error",
-            "error_type": GPU_FAULT_ERROR_TYPE,
-            "message": str(original) if original is not None else cause.detail,
-            "traceback": "",
-        }, True
+        }
+    if isinstance(cause, WorkerUnavailableError):
+        return _worker_unavailable_response(request_id, cause)
     return {
         "type": RESULT_MESSAGE,
         "id": request_id,
@@ -921,7 +1002,7 @@ def _batch_failure_response(
             f"{type(cause or error).__name__} for the whole batch"
         ),
         "traceback": "",
-    }, False
+    }
 
 
 class PredictorWorker:
