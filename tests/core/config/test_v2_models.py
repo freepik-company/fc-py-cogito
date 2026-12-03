@@ -25,7 +25,7 @@ predictors:
     route: {path: /v1/sdxl}
     threads: 2
     resources: {gpus: 0.5, gpu_memory: 0.5, gpu_compute: 50}
-    batching: {enabled: true, max_batch_size: 8, max_wait_ms: 10}
+    batching: {enabled: true, max_batch_size: 8, max_wait_ms: 10, max_queue_size: 16}
   - name: clip
     class: predict_clip:Predictor
     resources: {gpus: 0.25}
@@ -51,7 +51,7 @@ def test_parses_the_v2_schema():
         gpus=0.5, gpu_memory=0.5, gpu_compute=50
     )
     assert sdxl.get_batching == BatchingConfig(
-        enabled=True, max_batch_size=8, max_wait_ms=10
+        enabled=True, max_batch_size=8, max_wait_ms=10, max_queue_size=16
     )
 
 
@@ -65,6 +65,15 @@ def test_predictor_defaults():
     assert clip.get_resources.gpu_memory is None
     assert clip.get_resources.gpu_compute is None
     assert clip.get_batching is None
+
+
+def test_batching_defaults():
+    batching = BatchingConfig.default()
+
+    assert batching.enabled is False
+    assert batching.max_batch_size is None
+    assert batching.max_wait_ms is None
+    assert batching.max_queue_size is None
 
 
 def test_resources_default_to_no_gpu_constraint():
@@ -110,6 +119,10 @@ def test_route_only_needs_a_path():
         {"name": "a", "class": "m:P", "resources": {"gpus": "half"}},
         {"name": "a", "class": "m:P", "resources": {"gpu_compute": "most"}},
         {"name": "a", "class": "m:P", "batching": {"max_batch_size": "big"}},
+        {"name": "a", "class": "m:P", "batching": {"max_batch_size": 0}},
+        {"name": "a", "class": "m:P", "batching": {"max_wait_ms": -1}},
+        {"name": "a", "class": "m:P", "batching": {"max_queue_size": 0}},
+        {"name": "a", "class": "m:P", "batching": {"max_queue_size": "deep"}},
     ],
 )
 def test_invalid_predictor_fails_validation(predictor):

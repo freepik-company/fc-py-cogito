@@ -242,13 +242,18 @@ class Application:
                 max_batch_size=batching.max_batch_size,
                 max_wait_ms=batching.max_wait_ms,
                 # The batched handler does not take the server.threads
-                # semaphore. The batcher accepts max_batch_size plus the larger
-                # of server.threads and max_batch_size requests in flight, the
-                # running batch included, so a full batch can always queue up
-                # behind the running one. A request past that is answered with
-                # 429.
-                max_queue_size=max(
-                    self.config.cogito.get_server_threads, batching.max_batch_size
+                # semaphore. The batcher accepts max_batch_size plus
+                # batching.max_queue_size requests in flight, the running batch
+                # included. Unset, the queue takes the larger of server.threads
+                # and max_batch_size, so a full batch can always queue up behind
+                # the running one. A request past that is answered with 429.
+                max_queue_size=(
+                    batching.max_queue_size
+                    if batching.max_queue_size is not None
+                    else max(
+                        self.config.cogito.get_server_threads,
+                        batching.max_batch_size,
+                    )
                 ),
             )
 

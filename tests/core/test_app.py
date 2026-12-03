@@ -1144,6 +1144,29 @@ def test_a_full_batch_queue_is_answered_with_429(tmp_path, batch_predictor, no_w
     assert [status for status, _ in served] == [200, 200, 200, 200]
 
 
+@pytest.mark.parametrize(
+    "batching, capacity",
+    [
+        # threads: 3 in the config: the queue defaults to max(3, max_batch_size).
+        ("batching: {enabled: true, max_batch_size: 2, max_wait_ms: 10}", 2 + 3),
+        ("batching: {enabled: true, max_batch_size: 4, max_wait_ms: 10}", 4 + 4),
+        (
+            "batching: {enabled: true, max_batch_size: 2, max_wait_ms: 10, "
+            "max_queue_size: 7}",
+            2 + 7,
+        ),
+    ],
+)
+def test_batching_max_queue_size_bounds_the_batcher(
+    tmp_path, batch_predictor, no_workers, batching, capacity
+):
+    application = Application(
+        write_v2_config(tmp_path, batching, module="cogito_app_batch_predictor")
+    )
+
+    assert application._batcher._capacity == capacity
+
+
 def test_a_duck_typed_predictor_is_batched_over_predict(
     tmp_path, echo_predictor, no_workers
 ):
