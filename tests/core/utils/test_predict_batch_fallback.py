@@ -119,6 +119,16 @@ class TupleBatch(SyncBatch):
         return tuple(Result(length=0) for _ in inputs)
 
 
+class DictBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]):
+        return {index: Result(length=0) for index, _ in enumerate(inputs)}
+
+
+class StrBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]):
+        return "ab"
+
+
 def run_on_loop(predictor, inputs):
     async def main():
         return threading.get_ident(), await run_predict_batch(predictor, inputs)
@@ -181,9 +191,16 @@ class TestFallbackToPredict(unittest.TestCase):
         self.assertEqual(run(predictor, []), [])
         self.assertEqual(predictor.predict_calls, [])
 
-    def test_predict_error_propagates(self):
-        with self.assertRaisesRegex(ValueError, "boom"):
-            run(FailingPredict(), [{"text": "a"}, {"text": "boom"}])
+    def test_predict_error_becomes_the_result_of_its_item(self):
+        predictor = FailingPredict()
+
+        results = run(predictor, [{"text": "a"}, {"text": "boom"}, {"text": "cd"}])
+
+        self.assertEqual(results[0], Result(length=1))
+        self.assertIsInstance(results[1], ValueError)
+        self.assertEqual(str(results[1]), "boom")
+        self.assertEqual(results[2], Result(length=2))
+        self.assertEqual(predictor.predict_calls, ["a", "cd"])
 
 
 class TestPredictBatchOverride(unittest.TestCase):
@@ -233,8 +250,17 @@ class TestMappingInputsAreValidated(unittest.TestCase):
 
 
 class TestOverrideResultLength(unittest.TestCase):
-    def test_wrong_length_or_non_list_result_raises(self):
-        cases = [(ShortBatch, "got 1 results for 2 inputs"), (TupleBatch, "got tuple")]
+    def test_a_tuple_result_is_accepted_as_a_list(self):
+        results = run(TupleBatch(), [Item(text="a"), Item(text="b")])
+
+        self.assertEqual(results, [Result(length=0), Result(length=0)])
+
+    def test_wrong_length_or_non_sequence_result_raises(self):
+        cases = [
+            (ShortBatch, "got 1 results for 2 inputs"),
+            (DictBatch, "got dict"),
+            (StrBatch, "got str"),
+        ]
         for predictor_class, message in cases:
             with self.subTest(predictor=predictor_class.__name__):
                 with self.assertRaisesRegex(ValueError, message):
