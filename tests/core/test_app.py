@@ -912,3 +912,142 @@ def test_each_application_exports_only_its_own_gpu_gauges(
 
     assert {key[2] for key in _scrape_gpu_gauges(first)} == {"0"}
     assert {key[2] for key in _scrape_gpu_gauges(second)} == {"1"}
+
+
+BATCH_PREDICTOR = textwrap.dedent(
+    """
+    from typing import List
+
+    from pydantic import BaseModel
+
+    from cogito import BasePredictor
+
+
+    class Item(BaseModel):
+        value: int
+
+
+    class Predictor(BasePredictor):
+        batches = []
+
+        def setup(self):
+            pass
+
+        def predict(self, value: int) -> int:
+            return value * 2
+
+        def predict_batch(self, inputs: List[Item]) -> List[int]:
+            Predictor.batches.append([item.value for item in inputs])
+            return [item.value * 3 for item in inputs]
+    """
+)
+
+
+@pytest.fixture
+def batch_predictor(tmp_path, monkeypatch):
+    (tmp_path / "cogito_app_batch_predictor.py").write_text(BATCH_PREDICTOR)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    yield
+    sys.modules.pop("cogito_app_batch_predictor", None)
+
+
+def test_in_process_route_predicts_through_the_batcher_when_enabled(
+    tmp_path, batch_predictor, no_workers
+):
+    config_path = write_v2_config(
+        tmp_path,
+        "batching: {enabled: true, max_batch_size: 3, max_wait_ms: 60000}",
+        module="cogito_app_batch_predictor",
+    )
+    application = Application(config_path)
+
+    async def main():
+        async with application.app.router.lifespan_context(application.app):
+            responses = await asyncio.gather(
+                *(
+                    post(application.app, "/v1/echo", {"value": value})
+                    for value in (1, 2, 3)
+                )
+            )
+            assert not application._batcher._closed
+        return responses
+
+    responses = asyncio.run(main())
+
+    assert [status for status, _ in responses] == [200, 200, 200]
+    bodies = [json.loads(body) for _, body in responses]
+    assert [body["result"] for body in bodies] == [3, 6, 9]
+    assert [body["input"] for body in bodies] == [
+        {"value": 1},
+        {"value": 2},
+        {"value": 3},
+    ]
+    assert set(bodies[0]) == {"inference_time_seconds", "input", "result"}
+    batches = sys.modules["cogito_app_batch_predictor"].Predictor.batches
+    assert sorted(batches[0]) == [1, 2, 3] and len(batches) == 1
+    # The shutdown of the app closes the batcher.
+    assert application._batcher._closed
+
+
+@pytest.mark.parametrize(
+    "batching", ["", "batching: {enabled: false, max_batch_size: 3, max_wait_ms: 10}"]
+)
+def test_in_process_route_does_not_batch_unless_enabled(
+    tmp_path, batch_predictor, no_workers, batching
+):
+    config_path = write_v2_config(
+        tmp_path, batching, module="cogito_app_batch_predictor"
+    )
+    application = Application(config_path)
+
+    status, body = asyncio.run(post(application.app, "/v1/echo", {"value": 2}))
+
+    assert application._batcher is None
+    assert status == 200
+    # predict, not predict_batch.
+    assert json.loads(body)["result"] == 4
+
+
+@pytest.mark.parametrize(
+    "batching, missing",
+    [
+        (
+            "batching: {enabled: true, max_wait_ms: 10}",
+            "batching.max_batch_size",
+        ),
+        (
+            "batching: {enabled: true, max_batch_size: 3}",
+            "batching.max_wait_ms",
+        ),
+        (
+            "batching: {enabled: true}",
+            "batching.max_batch_size and batching.max_wait_ms",
+        ),
+    ],
+)
+def test_batching_enabled_without_its_limits_fails_at_startup(
+    tmp_path, batch_predictor, no_workers, batching, missing
+):
+    config_path = write_v2_config(
+        tmp_path, batching, module="cogito_app_batch_predictor"
+    )
+
+    with pytest.raises(
+        ValueError, match=f"predictor 'echo' enables batching without {missing}$"
+    ):
+        Application(config_path)
+
+
+def test_batching_in_worker_mode_is_not_supported_yet(
+    tmp_path, batch_predictor, no_workers, monkeypatch
+):
+    monkeypatch.setattr(gateway, "gpu_inventory", lambda: _one_gpu(0))
+    config_path = write_v2_config(
+        tmp_path,
+        "resources: {gpus: 1}\n"
+        "batching: {enabled: true, max_batch_size: 3, max_wait_ms: 10}",
+        module="cogito_app_batch_predictor",
+    )
+
+    with pytest.raises(ValueError, match="not supported yet .*issues/243"):
+        Application(config_path)

@@ -34,6 +34,8 @@ except ImportError:
     # Pydantic v1
     from pydantic.fields import Field
 
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
 from pydantic import Field as PydanticField
 from pydantic import create_model
 
@@ -43,6 +45,7 @@ from cogito.api.responses import (
     ErrorResponse,
     ResultResponse,
 )
+from cogito.core.batcher import BatchError, Batcher
 from cogito.core.config.file import ConfigFile
 from cogito.core.exceptions import (
     ModelDownloadError,
@@ -187,13 +190,35 @@ def wrap_handler(
     response_model: ResultResponse,
     semaphore: Optional[Union[asyncio.Semaphore, threading.Semaphore]] = None,
     config: ConfigFile = None,
+    batcher: Optional[Batcher] = None,
 ) -> Callable:
+    """Build the route handler of a predictor's predict.
+
+    With a batcher, the handler is async and submits each request to it, so
+    concurrent requests are predicted together; see _batched_handler. Without
+    one, the handler calls original_handler directly, as an async handler if it
+    is a coroutine function and as a def one, run in FastAPI's threadpool,
+    otherwise.
+    """
     class_name, input_model = create_request_model(descriptor, original_handler)
 
     return_input = config.get_cogito_param('server.return_input_on_response') if config else True
     return_traceback = (
         config.get_cogito_param('server.return_traceback_on_response') if config else False
     )
+
+    if batcher is not None:
+        handler = _batched_handler(
+            class_name,
+            input_model,
+            original_handler,
+            response_model,
+            batcher,
+            return_input,
+            return_traceback,
+        )
+        handler.__annotations__ = {"input": input_model, "return": response_model}
+        return handler
 
     # Check if the original handler is an async function
     # Fixme Unify handler after replacing status checking model with file based mode.
@@ -318,6 +343,119 @@ def wrap_handler(
         f"Handler of {original_handler.__name__} annotated with {handler.__annotations__}"
     )
     return handler
+
+
+# Answered by their own exception handlers, in and out of a batch. A full
+# batch queue is a NoThreadsAvailableError, answered with 429.
+_HANDLED_ERRORS = (
+    BadRequestError,
+    NoThreadsAvailableError,
+    PredictorOutOfMemoryError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
+
+
+def _batched_handler(
+    class_name: str,
+    input_model: Any,
+    original_handler: Callable,
+    response_model: ResultResponse,
+    batcher: Batcher,
+    return_input: bool,
+    return_traceback: bool,
+) -> Callable:
+    """An async handler that predicts each request through batcher.
+
+    original_handler is the predictor's bound predict. Each request is
+    submitted as the item its predict_batch override takes, when that is a
+    pydantic model (validated here, so an invalid one fails its own request
+    only), and as the request model of predict otherwise, as run_predict_batch
+    expects. The batcher runs a def predict or predict_batch in a worker thread,
+    so the event loop is not blocked.
+
+    The server.threads semaphore does not apply: with its default of 1 every
+    batch would hold a single request and the others would get a 429. The
+    batcher's max_queue_size is what limits the requests waiting.
+
+    An item that failed on its own (an Exception among the results of
+    run_predict_batch) is answered as the single-item handler answers that
+    error: a BadRequestError with 400, anything else with an ErrorResponse.
+
+    inference_time_seconds and the inference duration histogram measure the
+    whole request, its wait for the batch included.
+    """
+    is_async = inspect.iscoroutinefunction(original_handler)
+    item_model = _batch_item_model(getattr(original_handler, "__self__", None))
+
+    async def handler(input: input_model):
+        try:
+            dict_input = input.model_dump()
+        except:
+            dict_input = input.dict()
+
+        item = input
+        if item_model is not None:
+            try:
+                item = item_model(**dict_input)
+            except ValidationError as e:
+                raise RequestValidationError(e.errors(), body=dict_input) from e
+
+        try:
+            start_time = time.time()
+            try:
+                result = await batcher.submit(item)
+            except BatchError as e:
+                cause = e.__cause__
+                if isinstance(cause, _HANDLED_ERRORS):
+                    raise cause from None
+                raise cause if isinstance(cause, Exception) else e
+            if isinstance(result, Exception):
+                raise result
+            end_time = time.time() - start_time
+            inference_duration_histogram.record(
+                end_time * 1000, {"predictor": class_name, "async": is_async}
+            )
+        except _HANDLED_ERRORS:
+            raise
+        except Exception as e:
+            logging.exception("predictor handler invocation failed")
+            return ErrorResponse(
+                message=_error_message(e),
+                traceback=_format_traceback(e) if return_traceback else None,
+            ).to_json_response()
+
+        return response_model(
+            inference_time_seconds=end_time,
+            input=dict_input if return_input else None,
+            result=result,
+        )
+
+    return handler
+
+
+def _batch_item_model(predictor: Any) -> Optional[type]:
+    """The pydantic model of the items of the predictor's predict_batch override.
+
+    None when the predictor does not override predict_batch, or its inputs are
+    not annotated as a list of a pydantic model.
+    """
+    if not isinstance(predictor, BasePredictor) or not overrides_predict_batch(
+        predictor
+    ):
+        return None
+    predict_batch = predictor.predict_batch
+    parameters = list(signature(predict_batch).parameters)
+    if not parameters:
+        return None
+    hint = get_type_hints(predict_batch).get(parameters[0])
+    args = get_args(hint)
+    if get_origin(hint) not in (list, collections.abc.Sequence) or len(args) != 1:
+        return None
+    item = args[0]
+    if isinstance(item, type) and issubclass(item, BaseModel):
+        return item
+    return None
 
 
 # TODO: Maybe the return is not correct: class_name,input_model
