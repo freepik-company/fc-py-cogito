@@ -4,6 +4,7 @@ per request, one predict_batch call per batch, one response per request.
 """
 
 import asyncio
+import json
 import textwrap
 
 import pytest
@@ -13,6 +14,11 @@ from cogito.core.exceptions import (
     PredictorOutOfMemoryError,
     WorkerPredictionError,
     WorkerTimeoutError,
+    WorkerUnavailableError,
+)
+from cogito.core.exceptioin_handlers import (
+    worker_timeout_exception_handler,
+    worker_unavailable_exception_handler,
 )
 from cogito.core.worker import PREDICT_MESSAGE, WorkerSpec, spawn_worker
 
@@ -25,7 +31,11 @@ BATCH_PREDICTORS = {
         from pydantic import BaseModel
 
         from cogito import BasePredictor
-        from cogito.core.exceptions import BadRequestError
+        from cogito.core.exceptions import (
+            BadRequestError,
+            WorkerTimeoutError,
+            WorkerUnavailableError,
+        )
 
         calls = itertools.count(1)
 
@@ -50,6 +60,10 @@ BATCH_PREDICTORS = {
                     raise ValueError(f"secret input {values}")
                 if -4 in values:
                     raise RuntimeError("CUDA error: out of memory")
+                if -5 in values:
+                    raise WorkerTimeoutError("upstream", 2.5)
+                if -6 in values:
+                    raise WorkerUnavailableError("upstream", "upstream is down")
                 results = []
                 for value in values:
                     if value == -1:
@@ -279,3 +293,43 @@ def test_stop_dispatches_the_queued_requests_first(batch_predictors_path, worker
 def test_worker_spec_rejects_invalid_batching(fields, error):
     with pytest.raises(ValueError, match=error):
         WorkerSpec(name="batched", class_path="m:P", **fields)
+
+
+def test_a_timeout_that_fails_the_batch_reaches_each_request_as_504(
+    batch_predictors_path, workers
+):
+    worker = start(
+        workers, "cogito_batching_predictor", max_batch_size=2, max_wait_ms=60000
+    )
+
+    errors = predict_all(worker, [{"value": -5}, {"value": 5}])
+
+    for error in errors:
+        assert type(error) is WorkerTimeoutError
+        assert (error.predictor, error.timeout) == ("upstream", 2.5)
+        response = asyncio.run(worker_timeout_exception_handler(None, error))
+        assert response.status_code == 504
+        assert json.loads(response.body) == {
+            "detail": "Predictor upstream did not respond within 2.5s"
+        }
+    assert worker.is_alive()
+
+
+def test_an_unavailable_worker_that_fails_the_batch_reaches_each_request_as_503(
+    batch_predictors_path, workers
+):
+    worker = start(
+        workers, "cogito_batching_predictor", max_batch_size=2, max_wait_ms=60000
+    )
+
+    errors = predict_all(worker, [{"value": -6}, {"value": 5}])
+
+    for error in errors:
+        assert type(error) is WorkerUnavailableError
+        assert (error.predictor, error.detail) == ("upstream", "upstream is down")
+        response = asyncio.run(worker_unavailable_exception_handler(None, error))
+        assert response.status_code == 503
+        assert json.loads(response.body) == {
+            "detail": "Worker for predictor upstream is unavailable: upstream is down"
+        }
+    assert worker.is_alive()

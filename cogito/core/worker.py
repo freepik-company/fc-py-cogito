@@ -103,6 +103,11 @@ OUT_OF_MEMORY_ERROR_TYPE = _qualified_name(PredictorOutOfMemoryError)
 # A fatal CUDA error that broke the worker's CUDA context, see
 # cogito.gpu.is_fatal_gpu_error and cogito.gpu.cuda_context_faulted.
 GPU_FAULT_ERROR_TYPE = _qualified_name(GPUFaultError)
+# A WorkerTimeoutError or WorkerUnavailableError that failed a whole batch: the
+# response carries the fields to raise it again in the gateway, so its own
+# handler answers it (504, 503), as in process.
+WORKER_TIMEOUT_ERROR_TYPE = _qualified_name(WorkerTimeoutError)
+WORKER_UNAVAILABLE_ERROR_TYPE = _qualified_name(WorkerUnavailableError)
 
 # Exit code of a worker that hit a fatal GPU fault: its CUDA context is unusable,
 # so it exits right after answering the request that hit it. Only taken for a GPU
@@ -853,7 +858,9 @@ def _batch_failure_response(
 
     An out-of-memory error and a fatal GPU fault are answered as for a single
     request, so the gateway raises PredictorOutOfMemoryError or GPUFaultError
-    and the worker exits after a GPU fault. Any other error gets a generic
+    and the worker exits after a GPU fault. So are a WorkerTimeoutError and a
+    WorkerUnavailableError, with their predictor and timeout or detail, so the
+    gateway raises them again for their own handlers (504, 503). Any other error gets a generic
     message that names its type only, without its message or traceback, as in
     process: they may quote the input of another request of the batch. The
     batcher logged it once, with its traceback.
@@ -867,6 +874,30 @@ def _batch_failure_response(
             "error_type": OUT_OF_MEMORY_ERROR_TYPE,
             "message": cause.message,
             "traceback": cause.traceback or "",
+        }, False
+    if isinstance(cause, WorkerTimeoutError):
+        return {
+            "type": RESULT_MESSAGE,
+            "id": request_id,
+            "status": "error",
+            "error_type": WORKER_TIMEOUT_ERROR_TYPE,
+            "message": str(cause),
+            "traceback": "",
+            "predictor": cause.predictor,
+            "timeout": cause.timeout,
+        }, False
+    if isinstance(cause, WorkerUnavailableError) and not isinstance(
+        cause, GPUFaultError
+    ):
+        return {
+            "type": RESULT_MESSAGE,
+            "id": request_id,
+            "status": "error",
+            "error_type": WORKER_UNAVAILABLE_ERROR_TYPE,
+            "message": str(cause),
+            "traceback": "",
+            "predictor": cause.predictor,
+            "detail": cause.detail,
         }, False
     if isinstance(cause, GPUFaultError):
         original = cause.__cause__
@@ -1011,6 +1042,17 @@ class PredictorWorker:
             raise BadRequestError(response["message"])
         if response["error_type"] == GPU_FAULT_ERROR_TYPE:
             raise GPUFaultError(name, f"fatal GPU fault: {response['message']}")
+        # Only a batch failure carries these fields: see _batch_failure_response.
+        if (
+            response["error_type"] == WORKER_TIMEOUT_ERROR_TYPE
+            and "timeout" in response
+        ):
+            raise WorkerTimeoutError(response["predictor"], response["timeout"])
+        if (
+            response["error_type"] == WORKER_UNAVAILABLE_ERROR_TYPE
+            and "detail" in response
+        ):
+            raise WorkerUnavailableError(response["predictor"], response["detail"])
         if response["error_type"] == OUT_OF_MEMORY_ERROR_TYPE:
             raise PredictorOutOfMemoryError(
                 name,
