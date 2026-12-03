@@ -8,7 +8,8 @@ from pydantic_core import to_jsonable_python
 
 from cogito.core.exceptions import BadRequestError, NoSetupMethodError
 from cogito.core.utils import (
-    _batch_item_model,
+    batch_item_inputs,
+    batch_item_model,
     batch_item_responses,
     run_predict_batch,
 )
@@ -75,7 +76,7 @@ def batch(
     try:
         config_path = ctx.get("config_path")
         predict_sdk = Predict(config_path, predictor=predictor)
-        item_model = _batch_item_model(predict_sdk.predictor_instance)
+        item_model = batch_item_model(predict_sdk.predictor_instance)
     except Exception as e:
         click.echo(f"Error initializing the predictor: {e}", err=True, color=True)
         exit(1)
@@ -205,7 +206,7 @@ def _parse_line(predict_sdk: Predict, item_model: Optional[type], line: str) -> 
         validated = predict_sdk.input_model_class(**payload)
         if item_model is None:
             return validated
-        return item_model(**validated.model_dump())
+        return item_model(**batch_item_inputs(item_model, validated.model_dump()))
     except ValidationError as e:
         return BadRequestError(f"Invalid payload: {e}")
 
