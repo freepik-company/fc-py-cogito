@@ -20,6 +20,7 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Union,
     get_args,
@@ -35,7 +36,7 @@ except ImportError:
     from pydantic.fields import Field
 
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 from pydantic import Field as PydanticField
 from pydantic import create_model
 
@@ -405,7 +406,7 @@ def _batched_handler(
         item = input
         if item_model is not None:
             try:
-                item = item_model(**dict_input)
+                item = item_model(**batch_item_inputs(item_model, dict_input))
             except ValidationError as e:
                 raise RequestValidationError(e.errors(), body=dict_input) from e
 
@@ -475,17 +476,61 @@ def _copy_error(error: Exception) -> Exception:
     return copy
 
 
+def _field_input_names(name: str, field: Any) -> Set[str]:
+    """The inputs that can fill an item field: its name and validation aliases.
+
+    That is a string alias, each string choice of an AliasChoices, and the
+    top-level key (the first element, if a string) of an AliasPath, on its own
+    or as a choice.
+    """
+    names = {name}
+    for alias in (field.alias, field.validation_alias):
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        for choice in choices:
+            if isinstance(choice, AliasPath):
+                choice = choice.path[0] if choice.path else None
+            if isinstance(choice, str):
+                names.add(choice)
+    return names
+
+
+def _allows_extra(item_model: type) -> bool:
+    return getattr(item_model, "model_config", {}).get("extra") == "allow"
+
+
+def batch_item_inputs(item_model: type, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """The inputs of predict that build the item of predict_batch.
+
+    Only the inputs that can fill an item field (see _field_input_names) are
+    kept: a predict parameter that the item lacks is dropped, so an item model
+    that forbids extra fields still accepts every request. An item model that
+    allows extra fields gets every input, as its extras.
+    """
+    if _allows_extra(item_model):
+        return dict(inputs)
+    names = set()
+    for name, field in item_model.model_fields.items():
+        names |= _field_input_names(name, field)
+    return {name: value for name, value in inputs.items() if name in names}
+
+
 def check_batch_item_model(item_model: type, input_model: type) -> None:
     """Fail at startup if a request can never build the predict_batch item.
 
     Each request is validated with predict's request model, then built into
     the item of predict_batch from those fields, so every required field of
-    the item must be a parameter of predict. The other mismatches only warn.
+    the item must be filled by a parameter of predict, by its name or one of
+    its validation aliases. The other mismatches only warn.
     """
+    inputs = set(input_model.model_fields)
+    filled_by = {
+        name: _field_input_names(name, field) & inputs
+        for name, field in item_model.model_fields.items()
+    }
     missing = [
         name
         for name, field in item_model.model_fields.items()
-        if field.is_required() and name not in input_model.model_fields
+        if field.is_required() and not filled_by[name]
     ]
     if missing:
         raise TypeError(
@@ -493,19 +538,16 @@ def check_batch_item_model(item_model: type, input_model: type) -> None:
             f"{', '.join(missing)}, which predict does not take: every batched "
             "request would be rejected"
         )
-    dropped = [
-        name for name in input_model.model_fields if name not in item_model.model_fields
-    ]
-    if dropped:
+    used = set().union(*filled_by.values())
+    dropped = [name for name in input_model.model_fields if name not in used]
+    if dropped and not _allows_extra(item_model):
         logging.warning(
             "predict takes %s, which the items of predict_batch (%s) do not: "
             "batched requests drop them",
             ", ".join(dropped),
             item_model.__name__,
         )
-    defaulted = [
-        name for name in item_model.model_fields if name not in input_model.model_fields
-    ]
+    defaulted = [name for name, inputs in filled_by.items() if not inputs]
     if defaulted:
         logging.warning(
             "The items of predict_batch (%s) take %s, which predict does not: "
@@ -544,8 +586,11 @@ def batch_item_model(predictor: Any) -> Optional[type]:
         and issubclass(args[0], BaseModel)
     ):
         return args[0]
+    name = (
+        predictor.__name__ if isinstance(predictor, type) else type(predictor).__name__
+    )
     raise TypeError(
-        f"{type(predictor).__name__}.predict_batch must take a list of a pydantic "
+        f"{name}.predict_batch must take a list of a pydantic "
         f"model, e.g. List[Item], to batch requests: got {hint!r}"
     )
 

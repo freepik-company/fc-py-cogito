@@ -22,6 +22,7 @@ from pydantic import ValidationError
 from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2.batching import BatchingConfig
 from cogito.core.exceptions import AllocationError
+from cogito.core.utils import batch_item_inputs
 from cogito.core.worker import WorkerSpec
 from cogito.gpu import MPS_PIPE_DIRECTORY_ENV, GPUInventory, gpu_inventory
 from cogito.scheduler import allocate
@@ -42,24 +43,10 @@ def predictor_threads(config: ConfigFile, predictor) -> int:
 def predictor_batching(predictor) -> Optional[BatchingConfig]:
     """
     The batching config of a v2 predictor, or None if it does not enable it.
-
-    Raises ValueError when it enables batching without max_batch_size or
-    max_wait_ms.
+    BatchingConfig requires max_batch_size and max_wait_ms once enabled.
     """
     batching = predictor.get_batching
-    if batching is None or not batching.enabled:
-        return None
-    missing = [
-        field
-        for field in ("max_batch_size", "max_wait_ms")
-        if getattr(batching, field) is None
-    ]
-    if missing:
-        raise ValueError(
-            f"predictor '{predictor.name}' enables batching without "
-            f"{' and '.join(f'batching.{field}' for field in missing)}"
-        )
-    return batching
+    return batching if batching is not None and batching.enabled else None
 
 
 MPS_LOG_DIRECTORY_ENV = "CUDA_MPS_LOG_DIRECTORY"
@@ -219,9 +206,11 @@ def forward_to_worker(
     in-process.
 
     With item_model, the model of the items of predict_batch when the worker
-    batches the requests, the inputs are validated as one item first, as the
-    in-process batched route does: an invalid one raises RequestValidationError
-    (422) without reaching the worker.
+    batches the requests, the inputs are checked as one item first, so an
+    invalid one raises RequestValidationError (422) without reaching the
+    worker. The worker still gets the original inputs and builds the item from
+    them, once: a model dump is not always valid input to the same model
+    (aliases, excluded fields, validators that change the value).
     """
     predict = predictor_class.predict
     signature = inspect.signature(predict)
@@ -238,7 +227,7 @@ def forward_to_worker(
     async def forward(**inputs: Any) -> Any:
         if item_model is not None:
             try:
-                inputs = item_model(**inputs).model_dump()
+                item_model(**batch_item_inputs(item_model, inputs))
             except ValidationError as e:
                 raise RequestValidationError(e.errors(), body=inputs) from e
         return await supervisor[name].predict(inputs)

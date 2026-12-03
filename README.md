@@ -114,7 +114,7 @@ class Predictor(BasePredictor):
 
 Save this file in your project directory according to the path specified in your `cogito.yaml` file.
 
-A predictor may also implement the optional `predict_batch`, as `def` or `async def`. It receives a list of validated inputs and returns a list (or a tuple or other sequence) with one result per input. Returning the results in the same order as the inputs is the predictor's responsibility: Cogito does not reorder them, but a result list of the wrong length raises an error that names both lengths. An item that fails does not fail the batch: `predict_batch` may return an `Exception` instance as the result of that item, and without `predict_batch` an exception raised by `predict` for an input becomes that input's result. A `BadRequestError` (a rejected input) is an item error too. Only resource and worker errors fail the whole batch, whether returned or raised, by `predict_batch` or by `predict`, so their own handlers answer them as for a single request: `PredictorOutOfMemoryError`, `WorkerTimeoutError`, `WorkerUnavailableError`, a CUDA out-of-memory error (a `RuntimeError` or torch's `OutOfMemoryError`) and a fatal CUDA error confirmed on the CUDA context. A raw CUDA out-of-memory error is raised as a `PredictorOutOfMemoryError` and a fatal CUDA error as a `GPUFaultError`, as from a worker. A `BadRequestError` never fails the batch, whatever its message says. Without `predict_batch`, an error that fails the batch stops the loop: `predict` is not called on the remaining inputs. With `predict_batch`, they are found before the length check, so they keep their own handler. Each item of a batch response is either `{"status": "ok", "result": ...}` or `{"status": "error", "kind": ..., "error": {"message": ..., "traceback": ...}}`, the error response of that item. `kind` is `"bad_request"` for a `BadRequestError`, which never carries a traceback and is logged as a warning, and `"internal"` for any other error, which carries its `traceback` only when `server.return_traceback_on_response` is on and is logged as an error. An empty message falls back to the exception's type name. `status` tells them apart, so an error is never read as a result. The batch response model accepts a `List[R]`, `Sequence[R]`, `Tuple[R, ...]` or `Optional[List[R]]` return hint, and raises a `TypeError` for any other one. Its type hints, `Annotated` constraints and `Field(...)` defaults included, drive the batch request and response models, as `predict`'s do. When the predictor enables batching (`batching: {enabled: true, max_batch_size: ..., max_wait_ms: ...}` on its entry of `predictors` in a v2 config), its route groups concurrent requests into batches and calls `predict_batch` once per batch, or loops over `predict` without it. That holds for a single predictor run in process and for a predictor run in its own worker: there the gateway still sends each request to the worker on its own, and the batches are formed inside the worker, next to the model. Each request is validated with `predict`'s parameters, as without batching, then turned into one item of `predict_batch`: its inputs must be annotated as a list of a pydantic model whose fields match `predict`'s parameters. A required item field that `predict` does not take fails at startup; an optional one always takes its default, and a `predict` parameter that the item lacks is dropped, both with a warning at startup. The route accepts up to `max_batch_size` plus the larger of `server.threads` (the predictor's own `threads` in a worker, if set) and `max_batch_size` requests at once, the batch being run included, so a full batch can always wait behind the running one; past that it answers 429. An error that `predict_batch` raises for the whole batch, other than a resource or worker error, is answered to each of its requests with a generic error that names its type only, without its message or traceback, since they may echo another request's input; the original is logged once. To reject one input, return the error as the result of that item instead.
+A predictor may also implement the optional `predict_batch`, as `def` or `async def`. It receives a list of validated inputs and returns a list (or a tuple or other sequence) with one result per input. Returning the results in the same order as the inputs is the predictor's responsibility: Cogito does not reorder them, but a result list of the wrong length raises an error that names both lengths. An item that fails does not fail the batch: `predict_batch` may return an `Exception` instance as the result of that item, and without `predict_batch` an exception raised by `predict` for an input becomes that input's result. A `BadRequestError` (a rejected input) is an item error too. Only resource and worker errors fail the whole batch, whether returned or raised, by `predict_batch` or by `predict`, so their own handlers answer them as for a single request: `PredictorOutOfMemoryError`, `WorkerTimeoutError`, `WorkerUnavailableError`, a CUDA out-of-memory error (a `RuntimeError` or torch's `OutOfMemoryError`) and a fatal CUDA error confirmed on the CUDA context. A raw CUDA out-of-memory error is raised as a `PredictorOutOfMemoryError` and a fatal CUDA error as a `GPUFaultError`, as from a worker. A `BadRequestError` never fails the batch, whatever its message says. Without `predict_batch`, an error that fails the batch stops the loop: `predict` is not called on the remaining inputs. With `predict_batch`, they are found before the length check, so they keep their own handler. Each item of a batch response is either `{"status": "ok", "result": ...}` or `{"status": "error", "kind": ..., "error": {"message": ..., "traceback": ...}}`, the error response of that item. `kind` is `"bad_request"` for a `BadRequestError`, which never carries a traceback and is logged as a warning, and `"internal"` for any other error, which carries its `traceback` only when `server.return_traceback_on_response` is on and is logged as an error. An empty message falls back to the exception's type name. `status` tells them apart, so an error is never read as a result. The batch response model accepts a `List[R]`, `Sequence[R]`, `Tuple[R, ...]` or `Optional[List[R]]` return hint, and raises a `TypeError` for any other one. Its type hints, `Annotated` constraints and `Field(...)` defaults included, drive the batch request and response models, as `predict`'s do. When the predictor enables batching (`batching: {enabled: true, max_batch_size: ..., max_wait_ms: ..., max_queue_size: ...}` on its entry of `predictors` in a v2 config), its route groups concurrent requests into batches and calls `predict_batch` once per batch, or loops over `predict` without it. That holds for a single predictor run in process and for a predictor run in its own worker: there the gateway still sends each request to the worker on its own, and the batches are formed inside the worker, next to the model. Each request is validated with `predict`'s parameters, as without batching, then turned into one item of `predict_batch`: its inputs must be annotated as a list of a pydantic model whose fields match `predict`'s parameters, by name or by a validation alias (a string alias, an `AliasChoices`, or an `AliasPath` whose first key is a `predict` parameter). A required item field that `predict` does not take fails at startup; an optional one always takes its default, and a `predict` parameter that the item lacks is dropped, both with a warning at startup. An item model with `extra="allow"` drops nothing: it gets every `predict` parameter, the ones it lacks as its extras. Batching is off by default (`enabled: false`); limits set while it is off are ignored, with a warning. Once enabled, `max_batch_size` (at least 1, the most requests in one batch) and `max_wait_ms` (0 or more, the most milliseconds a request waits for its batch to fill up) are required, and the config fails validation without them. `max_queue_size` is optional (at least 1): the route accepts up to `max_batch_size` plus `max_queue_size` requests at once, the batch being run included, and past that it answers 429. It defaults to the larger of the predictor's `threads` (`server.threads` when the predictor sets none) and `max_batch_size`, so a full batch can always wait behind the running one. In a worker, the gateway sets no deadline on a request it forwards, batched or not, so a queued request waits for its batch (up to `max_wait_ms` for it to fill, plus the batch being run ahead of it) without a timeout: only that capacity bounds the wait. A `max_queue_size` smaller than `max_batch_size` gives up that guarantee, so requests may get 429 sooner, and startup logs a warning. `max_queue_size` has no upper bound: every request it lets wait is held in memory instead of being answered with 429, so a very large value trades backpressure for memory and latency. The limits must be integers in range: a wrong type, a YAML boolean included, fails the config validation. An error that `predict_batch` raises for the whole batch, other than a resource or worker error, is answered to each of its requests with a generic error that names its type only, without its message or traceback, since they may echo another request's input; the original is logged once. To reject one input, return the error as the result of that item instead.
 
 ```python
 class Item(BaseModel):
@@ -176,6 +176,18 @@ cogito-cli predict --predictor sdxl --payload '{"prompt": "a red bicycle"}'
 ```
 
 With a single predictor `--predictor` can be left out. Predictions outside the server run the predictor in the CLI's own process, so the selected predictor must not declare GPU resources (`gpus`, `gpu_memory` or `gpu_compute`); serve those with `cogito-cli run`.
+
+#### Running Batch Predictions
+
+```bash
+# One JSON payload per line in in.jsonl, one result per line in out.jsonl
+cogito-cli batch --input in.jsonl --output out.jsonl
+
+# Batches of 16 lines, up to 4 batches at a time, with a named predictor
+cogito-cli batch --predictor sdxl --input in.jsonl --output out.jsonl --batch-size 16 --concurrency 4
+```
+
+See [Batch](#batch) for the output format.
 
 #### Running Training (Optional)
 
@@ -620,6 +632,7 @@ The **Cogito CLI** provides several commands to initialize, scaffold, and run yo
   - [Version](#version)
   - [Train](#train)
   - [Predict](#predict)
+  - [Batch](#batch)
   - [Help](#help)
 ---
 
@@ -985,6 +998,46 @@ cogito-cli [-c config_path] predict [--predictor NAME] --payload JSON_STRING
 - The payload structure depends on your specific predictor implementation
 - The output is formatted as indented JSON for better readability
 - To process the output programmatically, you can pipe the result to tools like `jq`
+
+### Batch
+
+Command: `batch`
+
+**Description:** Run a predictor offline over a JSONL file: one prediction payload per input line, one result per output line, in the same order.
+
+#### Options:
+
+- `--input FILE`: Required. JSONL file with one prediction payload (a JSON object) per line. Empty lines are skipped.
+- `--output FILE`: Required. JSONL file to write, with one result per input line, in the same order. Overwritten if it exists.
+- `--predictor TEXT`: Optional. Name of the predictor to run when the configuration declares several. Defaults to the only predictor when there is one.
+- `--batch-size INTEGER`: Optional. Number of input lines passed to each `predict_batch` call. Default: 8.
+- `--concurrency INTEGER`: Optional. Maximum number of batches predicted at the same time. Default: 1.
+
+#### Usage:
+
+```bash
+cogito-cli [-c config_path] batch --input FILE --output FILE [--predictor NAME] [--batch-size N] [--concurrency N]
+```
+
+**Example:**
+
+```bash
+printf '%s\n' '{"text": "hello"}' '{"text": "world"}' > in.jsonl
+cogito-cli batch --input in.jsonl --output out.jsonl --batch-size 2
+cat out.jsonl
+# {"status": "ok", "result": {...}}
+# {"status": "ok", "result": {...}}
+```
+
+**Behavior:**
+- Selects the predictor as `predict` does, and fails the same way when the selected predictor declares GPU resources
+- Calls the `setup()` method once, before the first batch (warns if not implemented)
+- Reads the input file line by line, without loading it whole, in batches of `--batch-size` lines
+- Calls the predictor's `predict_batch` once per batch or, without a `predict_batch` override, `predict` once per line
+- Predicts up to `--concurrency` batches at a time; a slow batch does not hold back the others, and the output is still written in input order
+- Writes `{"status": "ok", "result": ...}` for a line that succeeded and `{"status": "error", "kind": "bad_request" | "internal", "error": {"message": ...}}` for one that failed, as the server's batch responses do
+- A line that is not valid JSON or not a valid payload gets a `bad_request` error line; a failed item or batch gets `internal` error lines; the job goes on
+- Exits with 1 when the configuration, the predictor's setup or the input/output files fail; failed lines alone do not change the exit code
 
 ---
 
