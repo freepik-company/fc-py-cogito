@@ -1048,18 +1048,93 @@ def test_batching_enabled_without_its_limits_fails_at_startup(
         Application(config_path)
 
 
-def test_batching_in_worker_mode_is_not_supported_yet(
-    tmp_path, batch_predictor, no_workers, monkeypatch
+def test_batching_in_worker_mode_batches_in_the_worker(
+    tmp_path, batch_predictor, monkeypatch
 ):
     monkeypatch.setattr(gateway, "gpu_inventory", lambda: _one_gpu(0))
     config_path = write_v2_config(
         tmp_path,
         "resources: {gpus: 1}\n"
-        "batching: {enabled: true, max_batch_size: 3, max_wait_ms: 10}",
+        "batching: {enabled: true, max_batch_size: 3, max_wait_ms: 60000}",
+        module="cogito_app_batch_predictor",
+    )
+    application = Application(config_path)
+    app = application.app
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            return await asyncio.gather(
+                *(post(app, "/v1/echo", {"value": value}) for value in (1, 2, 3))
+            )
+
+    responses = asyncio.run(scenario())
+
+    spec = application.supervisor["echo"].spec
+    assert (spec.max_batch_size, spec.max_wait_ms) == (3, 60000)
+    # predict_batch triples, predict doubles: the full batch ran in the worker.
+    assert [(status, json.loads(body)["result"]) for status, body in responses] == [
+        (200, 3),
+        (200, 6),
+        (200, 9),
+    ]
+    assert application.map_model_to_instance == {}
+    assert_no_worker_left()
+
+
+def test_batching_in_worker_mode_answers_429_past_its_capacity(
+    tmp_path, batch_predictor, no_workers, monkeypatch
+):
+    # threads: 3 in the config: a batch of 2 plus max(3, 2) queued are in flight.
+    monkeypatch.setattr(gateway, "gpu_inventory", lambda: _one_gpu(0))
+    config_path = write_v2_config(
+        tmp_path,
+        "resources: {gpus: 1}\n"
+        "batching: {enabled: true, max_batch_size: 2, max_wait_ms: 10}",
+        module="cogito_app_batch_predictor",
+    )
+    application = Application(config_path)
+    app = application.app
+
+    async def scenario():
+        release = asyncio.Event()
+        sent = []
+
+        async def predict(inputs, timeout=None):
+            sent.append(inputs)
+            await release.wait()
+            return inputs["value"]
+
+        application.supervisor["echo"].predict = predict
+        held = [
+            asyncio.create_task(post(app, "/v1/echo", {"value": n})) for n in range(5)
+        ]
+        await until(lambda: len(sent) == 5)
+        rejected = await post(app, "/v1/echo", {"value": 9})
+        release.set()
+        return rejected, await asyncio.gather(*held), sent
+
+    (rejected_status, _), served, sent = asyncio.run(scenario())
+
+    assert rejected_status == 429
+    assert [status for status, _ in served] == [200] * 5
+    # Each request crosses as the item of predict_batch, validated here.
+    assert sent == [{"value": n} for n in range(5)]
+
+
+def test_batching_in_worker_mode_without_its_limits_fails_at_startup(
+    tmp_path, batch_predictor, no_workers, monkeypatch
+):
+    monkeypatch.setattr(gateway, "gpu_inventory", lambda: _one_gpu(0))
+    config_path = write_v2_config(
+        tmp_path,
+        "resources: {gpus: 1}\nbatching: {enabled: true, max_batch_size: 3}",
         module="cogito_app_batch_predictor",
     )
 
-    with pytest.raises(ValueError, match="not supported yet .*issues/243"):
+    with pytest.raises(
+        ValueError,
+        match="predictor 'echo' enables batching without batching.max_wait_ms$",
+    ):
         Application(config_path)
 
 

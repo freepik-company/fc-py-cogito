@@ -16,7 +16,11 @@ import shutil
 import tempfile
 from typing import Any, Callable, List, Optional
 
+from fastapi.exceptions import RequestValidationError
+from pydantic import ValidationError
+
 from cogito.core.config.file import ConfigFile
+from cogito.core.config.v2.batching import BatchingConfig
 from cogito.core.exceptions import AllocationError
 from cogito.core.worker import WorkerSpec
 from cogito.gpu import MPS_PIPE_DIRECTORY_ENV, GPUInventory, gpu_inventory
@@ -33,6 +37,29 @@ def predictor_threads(config: ConfigFile, predictor) -> int:
     if "threads" in predictor.model_fields_set:
         return predictor.get_threads
     return config.cogito.server.threads or 1
+
+
+def predictor_batching(predictor) -> Optional[BatchingConfig]:
+    """
+    The batching config of a v2 predictor, or None if it does not enable it.
+
+    Raises ValueError when it enables batching without max_batch_size or
+    max_wait_ms.
+    """
+    batching = predictor.get_batching
+    if batching is None or not batching.enabled:
+        return None
+    missing = [
+        field
+        for field in ("max_batch_size", "max_wait_ms")
+        if getattr(batching, field) is None
+    ]
+    if missing:
+        raise ValueError(
+            f"predictor '{predictor.name}' enables batching without "
+            f"{' and '.join(f'batching.{field}' for field in missing)}"
+        )
+    return batching
 
 
 MPS_LOG_DIRECTORY_ENV = "CUDA_MPS_LOG_DIRECTORY"
@@ -91,6 +118,7 @@ def build_worker_specs(
     specs = []
     for predictor in predictors:
         resources = predictor.get_resources
+        batching = predictor_batching(predictor)
         placement = placements.get(predictor.name)
         mps = None
         env = {}
@@ -158,6 +186,8 @@ def build_worker_specs(
                     else None
                 ),
                 mps=mps,
+                max_batch_size=batching.max_batch_size if batching else None,
+                max_wait_ms=batching.max_wait_ms if batching else None,
             )
         )
     return specs
@@ -179,12 +209,19 @@ def load_predictor_class(class_path: str) -> type:
     return getattr(module, class_name)
 
 
-def forward_to_worker(supervisor, name: str, predictor_class: type) -> Callable:
+def forward_to_worker(
+    supervisor, name: str, predictor_class: type, item_model: Optional[type] = None
+) -> Callable:
     """
     An async function with the signature and annotations of predictor_class's
     predict() (without self) that runs the prediction in the worker of predictor
     name, so wrap_handler builds the same request and response models as
     in-process.
+
+    With item_model, the model of the items of predict_batch when the worker
+    batches the requests, the inputs are validated as one item first, as the
+    in-process batched route does: an invalid one raises RequestValidationError
+    (422) without reaching the worker.
     """
     predict = predictor_class.predict
     signature = inspect.signature(predict)
@@ -199,6 +236,11 @@ def forward_to_worker(supervisor, name: str, predictor_class: type) -> Callable:
 
     @functools.wraps(predict)
     async def forward(**inputs: Any) -> Any:
+        if item_model is not None:
+            try:
+                inputs = item_model(**inputs).model_dump()
+            except ValidationError as e:
+                raise RequestValidationError(e.errors(), body=inputs) from e
         return await supervisor[name].predict(inputs)
 
     forward.__signature__ = signature.replace(parameters=parameters)

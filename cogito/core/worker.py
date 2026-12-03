@@ -14,7 +14,8 @@ import threading
 import time
 import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import wait as wait_futures
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from multiprocessing.connection import Connection, wait
@@ -36,6 +37,7 @@ from typing import (
 from fastapi.encoders import jsonable_encoder
 from pydantic import BaseModel
 
+from cogito.core.batcher import Batcher, BatchError
 from cogito.core.exceptions import (
     BadRequestError,
     GPUFaultError,
@@ -45,6 +47,7 @@ from cogito.core.exceptions import (
     WorkerTimeoutError,
     WorkerUnavailableError,
 )
+from cogito.core.utils import batch_item_model, run_predict_batch
 from cogito.gpu import (
     DEFAULT_MPS_PIPE_DIRECTORY,
     GPU_MEMORY_LIMIT_ENV,
@@ -129,6 +132,9 @@ class WorkerSpec:
     only with MPS is the compute share enforced at all.
     env holds extra resource variables, applied after the ones cogito sets.
     concurrency is how many requests the worker runs at the same time.
+    With max_batch_size, the worker batches its requests instead: a Batcher
+    groups them, max_wait_ms after the first one at most, and runs one
+    predict_batch per batch; concurrency does not apply.
     """
 
     name: str
@@ -139,10 +145,22 @@ class WorkerSpec:
     gpu_memory_limit: Optional[int] = None
     mps: Optional[bool] = None
     gpu_compute: Optional[float] = None
+    max_batch_size: Optional[int] = None
+    max_wait_ms: Optional[int] = None
 
     def __post_init__(self):
         if self.concurrency < 1:
             raise ValueError(f"concurrency must be at least 1, got {self.concurrency}")
+        if (self.max_batch_size is None) != (self.max_wait_ms is None):
+            raise ValueError("max_batch_size and max_wait_ms go together")
+        if self.max_batch_size is not None and self.max_batch_size < 1:
+            raise ValueError(
+                f"max_batch_size must be at least 1, got {self.max_batch_size}"
+            )
+        if self.max_wait_ms is not None and self.max_wait_ms < 0:
+            raise ValueError(
+                f"max_wait_ms must not be negative, got {self.max_wait_ms}"
+            )
         if self.gpu_memory_limit is not None and self.gpu_memory_limit < MB:
             raise ValueError(
                 f"gpu_memory_limit must be at least {MB} bytes (1MB), "
@@ -549,7 +567,11 @@ def _error_response(request_id: str, error: BaseException) -> Dict[str, Any]:
         "status": "error",
         "error_type": error_type,
         "message": message,
-        "traceback": traceback.format_exc(),
+        # From the error itself, not the exception being handled: a batch item
+        # may return its error instead of raising it.
+        "traceback": "".join(
+            traceback.format_exception(type(error), error, error.__traceback__)
+        ),
     }
 
 
@@ -645,6 +667,10 @@ def _serve(
             except (BrokenPipeError, OSError):
                 pass
 
+    if spec.max_batch_size is not None:
+        _serve_batched(spec, predictor, conn, reply, event_loop)
+        return
+
     if inspect.iscoroutinefunction(predictor.predict):
         if event_loop is None:
             event_loop = _EventLoopThread(f"cogito-worker-{spec.name}-loop")
@@ -694,6 +720,177 @@ def _serve(
         executor.shutdown(wait=True)
         if event_loop is not None:
             event_loop.close()
+
+
+def _serve_batched(
+    spec: WorkerSpec,
+    predictor: Any,
+    conn: Connection,
+    reply: Callable[[str], None],
+    event_loop: Optional[_EventLoopThread],
+) -> None:
+    """
+    Run prediction requests through a Batcher until the parent asks the worker
+    to stop or goes away.
+
+    Each predict message is one request, submitted to the batcher on the
+    worker's event loop (the one its setup() ran on, if any), so concurrent
+    requests share a batch and predict_batch, or a loop over predict, runs once
+    per batch, as in process (see cogito.core.utils.run_predict_batch). Each
+    request still gets its own response. A request cancelled before its batch
+    runs takes no slot in it; one cancelled later gets no response. A stop
+    dispatches the queued requests first.
+    """
+    if event_loop is None:
+        event_loop = _EventLoopThread(f"cogito-worker-{spec.name}-loop")
+    batcher = Batcher(
+        functools.partial(run_predict_batch, predictor),
+        max_batch_size=spec.max_batch_size,
+        max_wait_ms=spec.max_wait_ms,
+    )
+    item_model = batch_item_model(predictor)
+
+    # Requests not answered yet, by id.
+    running: Dict[str, Future] = {}
+    running_lock = threading.Lock()
+
+    def forget(request_id: str, _: Future) -> None:
+        with running_lock:
+            running.pop(request_id, None)
+
+    try:
+        while True:
+            try:
+                message = conn.recv()
+            except (EOFError, OSError):
+                # The gateway is gone, maybe halfway through a message: only an
+                # explicit stop drains the requests still running.
+                _exit_with_process_group()
+            if message == STOP_MESSAGE:
+                break
+            if not isinstance(message, dict):
+                continue
+            if message.get("type") == PREDICT_MESSAGE:
+                job = asyncio.run_coroutine_threadsafe(
+                    _predict_batched(batcher, item_model, message, reply),
+                    event_loop.loop,
+                )
+                with running_lock:
+                    running[message["id"]] = job
+                job.add_done_callback(functools.partial(forget, message["id"]))
+            elif message.get("type") == CANCEL_MESSAGE:
+                with running_lock:
+                    job = running.get(message.get("id"))
+                if job is not None:
+                    job.cancel()
+    finally:
+        try:
+            event_loop.run(batcher.aclose(drain=True))
+        finally:
+            with running_lock:
+                jobs = list(running.values())
+            # Their responses, sent once the batcher resolved them.
+            wait_futures(jobs)
+            event_loop.close()
+
+
+async def _predict_batched(
+    batcher: Batcher,
+    item_model: Optional[type],
+    message: Dict[str, Any],
+    reply: Callable[[str], None],
+) -> None:
+    """Predict one request through batcher and send its response."""
+    request_id = message["id"]
+    fatal = False
+    try:
+        inputs = message["inputs"]
+        # The gateway validated the item already; without a predict_batch
+        # override, run_predict_batch validates the inputs with predict's model.
+        item = inputs if item_model is None else item_model(**inputs)
+        result = await batcher.submit(item)
+    except asyncio.CancelledError:
+        # The gateway gave up on it: nobody waits for a response.
+        raise
+    except BatchError as e:
+        response, fatal = _batch_failure_response(request_id, e)
+    except BaseException as e:
+        response = _error_response(request_id, e)
+    else:
+        if isinstance(result, Exception):
+            # An item that failed on its own.
+            response = _error_response(request_id, result)
+        else:
+            response = _ok_response(request_id, result)
+    try:
+        payload = json.dumps(response)
+    except (TypeError, ValueError) as e:
+        error = _error_response(request_id, e)
+        error["message"] = f"Unable to serialise the prediction result: {e}"
+        payload = json.dumps(error)
+    # Off the event loop: a send may block on a full pipe.
+    await asyncio.to_thread(reply, payload)
+    if fatal:
+        await asyncio.to_thread(_exit_after_gpu_fault, reply)
+
+
+def _ok_response(request_id: str, result: Any) -> Dict[str, Any]:
+    try:
+        result = jsonable_encoder(result)
+    except Exception as e:
+        error = _error_response(request_id, e)
+        error["message"] = f"Unable to serialise the prediction result: {e}"
+        return error
+    return {"type": RESULT_MESSAGE, "id": request_id, "status": "ok", "result": result}
+
+
+def _batch_failure_response(
+    request_id: str, error: BatchError
+) -> Tuple[Dict[str, Any], bool]:
+    """
+    The response of one request of a batch that failed as a whole, and whether
+    the batch hit a fatal GPU fault.
+
+    An out-of-memory error and a fatal GPU fault are answered as for a single
+    request, so the gateway raises PredictorOutOfMemoryError or GPUFaultError
+    and the worker exits after a GPU fault. Any other error gets a generic
+    message that names its type only, without its message or traceback, as in
+    process: they may quote the input of another request of the batch. The
+    batcher logged it once, with its traceback.
+    """
+    cause = error.__cause__
+    if isinstance(cause, PredictorOutOfMemoryError):
+        return {
+            "type": RESULT_MESSAGE,
+            "id": request_id,
+            "status": "error",
+            "error_type": OUT_OF_MEMORY_ERROR_TYPE,
+            "message": cause.message,
+            "traceback": cause.traceback or "",
+        }, False
+    if isinstance(cause, GPUFaultError):
+        original = cause.__cause__
+        return {
+            "type": RESULT_MESSAGE,
+            "id": request_id,
+            "status": "error",
+            "error_type": GPU_FAULT_ERROR_TYPE,
+            "message": str(original) if original is not None else cause.detail,
+            "traceback": "",
+        }, True
+    return {
+        "type": RESULT_MESSAGE,
+        "id": request_id,
+        "status": "error",
+        # Never the cause's own type: a BadRequestError that fails the whole
+        # batch is not the rejection of this request.
+        "error_type": _qualified_name(BatchError),
+        "message": (
+            "The batch of this request failed: predict_batch raised "
+            f"{type(cause or error).__name__} for the whole batch"
+        ),
+        "traceback": "",
+    }, False
 
 
 class PredictorWorker:

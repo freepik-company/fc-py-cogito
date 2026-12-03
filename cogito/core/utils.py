@@ -246,6 +246,8 @@ def wrap_handler(
                     PredictorOutOfMemoryError,
                     WorkerTimeoutError,
                     WorkerUnavailableError,
+                    # A batched worker route validates the predict_batch item.
+                    RequestValidationError,
                 ):
                     # Answered by their exception handlers.
                     raise
@@ -390,9 +392,9 @@ def _batched_handler(
     whole request, its wait for the batch included.
     """
     is_async = inspect.iscoroutinefunction(original_handler)
-    item_model = _batch_item_model(getattr(original_handler, "__self__", None))
+    item_model = batch_item_model(getattr(original_handler, "__self__", None))
     if item_model is not None:
-        _check_batch_item_model(item_model, input_model)
+        check_batch_item_model(item_model, input_model)
 
     async def handler(input: input_model):
         try:
@@ -473,7 +475,7 @@ def _copy_error(error: Exception) -> Exception:
     return copy
 
 
-def _check_batch_item_model(item_model: type, input_model: type) -> None:
+def check_batch_item_model(item_model: type, input_model: type) -> None:
     """Fail at startup if a request can never build the predict_batch item.
 
     Each request is validated with predict's request model, then built into
@@ -513,9 +515,10 @@ def _check_batch_item_model(item_model: type, input_model: type) -> None:
         )
 
 
-def _batch_item_model(predictor: Any) -> Optional[type]:
+def batch_item_model(predictor: Any) -> Optional[type]:
     """The pydantic model of the items of the predictor's predict_batch override.
 
+    predictor is an instance or, for a predictor run in a worker, its class.
     None when the predictor does not override predict_batch, a duck-typed one
     without BasePredictor included: run_predict_batch then loops over predict.
     An override must take a list of a pydantic model, ``List[Item]`` or
@@ -527,6 +530,11 @@ def _batch_item_model(predictor: Any) -> Optional[type]:
         return None
     predict_batch = predictor.predict_batch
     parameters = list(signature(predict_batch).parameters)
+    # On the class, a plain method still takes self first.
+    if isinstance(predictor, type) and not isinstance(
+        inspect.getattr_static(predictor, "predict_batch"), (staticmethod, classmethod)
+    ):
+        parameters = parameters[1:]
     hint = get_type_hints(predict_batch).get(parameters[0]) if parameters else None
     args = get_args(hint)
     if (
@@ -574,11 +582,12 @@ def _check_predict_batch_override(predict_batch):
 def overrides_predict_batch(predictor: BasePredictor) -> bool:
     """Whether the predictor's class, or a parent of it, overrides predict_batch.
 
-    A duck-typed predictor, not a BasePredictor, overrides it when it defines
-    one.
+    predictor is an instance or its class. A duck-typed predictor, not a
+    BasePredictor, overrides it when it defines one.
     """
+    predictor_class = predictor if isinstance(predictor, type) else type(predictor)
     predict_batch = getattr(
-        type(predictor), "predict_batch", BasePredictor.predict_batch
+        predictor_class, "predict_batch", BasePredictor.predict_batch
     )
     return predict_batch is not BasePredictor.predict_batch
 
