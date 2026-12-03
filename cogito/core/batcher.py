@@ -4,7 +4,7 @@ import inspect
 import logging
 from typing import Any, Awaitable, Callable, List, Optional, Tuple, Union
 
-from cogito.core.exceptions import BatcherQueueFullError
+from cogito.core.exceptions import BatcherClosedError, BatcherQueueFullError
 
 _logger = logging.getLogger(__name__)
 
@@ -99,7 +99,7 @@ class Batcher:
     async def submit(self, item: Any) -> Any:
         """Add item to the next batch and return its result."""
         if self._closed:
-            raise RuntimeError("The batcher is closed")
+            raise BatcherClosedError("The batcher is closed")
         loop = asyncio.get_running_loop()
         if self._loop is not loop and self._is_running():
             raise RuntimeError("The batcher runs on another event loop")
@@ -117,11 +117,11 @@ class Batcher:
 
     async def aclose(self, drain: bool = True, timeout: Optional[float] = None) -> None:
         """
-        Stop the batcher; later submissions raise RuntimeError.
+        Stop the batcher; later submissions raise BatcherClosedError.
 
         With drain, the running batch and the queued submissions are dispatched
         first, for up to timeout seconds if given. Without it, or once the
-        timeout expires, they raise RuntimeError at once, although a blocking
+        timeout expires, they raise BatcherClosedError at once, although a blocking
         predict_batch already running in its thread still runs to the end.
         """
         if self._is_running() and self._loop is not asyncio.get_running_loop():
@@ -199,7 +199,7 @@ class Batcher:
                 pending.append(entry[1])
         for future in pending:
             if not future.done():
-                error = RuntimeError("The batcher stopped")
+                error = BatcherClosedError("The batcher stopped")
                 error.__cause__ = cause
                 future.set_exception(error)
 
@@ -264,6 +264,13 @@ class Batcher:
                 if not future.done():
                     future.set_result(result)
             return
+        # Logged once here, with its traceback: its callers log it briefly.
+        _logger.error(
+            "predict_batch raised %s for a batch of %d",
+            type(value).__name__,
+            len(batch),
+            exc_info=(type(value), value, value.__traceback__),
+        )
         for _, future, _ in batch:
             if not future.done():
                 # One exception per caller, so their tracebacks do not pile up on

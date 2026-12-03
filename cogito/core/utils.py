@@ -34,6 +34,8 @@ except ImportError:
     # Pydantic v1
     from pydantic.fields import Field
 
+from fastapi.exceptions import RequestValidationError
+from pydantic import BaseModel, ValidationError
 from pydantic import Field as PydanticField
 from pydantic import create_model
 
@@ -43,8 +45,10 @@ from cogito.api.responses import (
     ErrorResponse,
     ResultResponse,
 )
+from cogito.core.batcher import BatchError, Batcher
 from cogito.core.config.file import ConfigFile
 from cogito.core.exceptions import (
+    BatcherClosedError,
     ModelDownloadError,
     NoThreadsAvailableError,
     BadRequestError,
@@ -187,13 +191,35 @@ def wrap_handler(
     response_model: ResultResponse,
     semaphore: Optional[Union[asyncio.Semaphore, threading.Semaphore]] = None,
     config: ConfigFile = None,
+    batcher: Optional[Batcher] = None,
 ) -> Callable:
+    """Build the route handler of a predictor's predict.
+
+    With a batcher, the handler is async and submits each request to it, so
+    concurrent requests are predicted together; see _batched_handler. Without
+    one, the handler calls original_handler directly, as an async handler if it
+    is a coroutine function and as a def one, run in FastAPI's threadpool,
+    otherwise.
+    """
     class_name, input_model = create_request_model(descriptor, original_handler)
 
     return_input = config.get_cogito_param('server.return_input_on_response') if config else True
     return_traceback = (
         config.get_cogito_param('server.return_traceback_on_response') if config else False
     )
+
+    if batcher is not None:
+        handler = _batched_handler(
+            class_name,
+            input_model,
+            original_handler,
+            response_model,
+            batcher,
+            return_input,
+            return_traceback,
+        )
+        handler.__annotations__ = {"input": input_model, "return": response_model}
+        return handler
 
     # Check if the original handler is an async function
     # Fixme Unify handler after replacing status checking model with file based mode.
@@ -320,6 +346,202 @@ def wrap_handler(
     return handler
 
 
+# Answered by their own exception handlers, in and out of a batch.
+_HANDLED_ERRORS = (
+    BadRequestError,
+    PredictorOutOfMemoryError,
+    WorkerTimeoutError,
+    WorkerUnavailableError,
+)
+
+
+def _batched_handler(
+    class_name: str,
+    input_model: Any,
+    original_handler: Callable,
+    response_model: ResultResponse,
+    batcher: Batcher,
+    return_input: bool,
+    return_traceback: bool,
+) -> Callable:
+    """An async handler that predicts each request through batcher.
+
+    original_handler is the predictor's bound predict. Each request is
+    submitted as the item its predict_batch override takes, when that is a
+    pydantic model (validated here, so an invalid one fails its own request
+    only), and as the request model of predict otherwise, as run_predict_batch
+    expects. The batcher runs a def predict or predict_batch in a worker thread,
+    so the event loop is not blocked.
+
+    The server.threads semaphore does not apply: with its default of 1 every
+    batch would hold a single request and the others would get a 429. The
+    batcher's capacity limits the requests in flight instead, the running
+    batch included: a request past it is answered with 429. A closed or
+    stopped batcher is answered with 503, as an unavailable worker.
+
+    An item that failed on its own (an Exception among the results of
+    run_predict_batch) is answered as the single-item handler answers that
+    error: a BadRequestError with 400, anything else with an ErrorResponse.
+    A whole batch that failed with a resource or worker error is answered by
+    that error's handler; with any other error, by a generic ErrorResponse
+    that names its type only, since its message may quote another request.
+
+    inference_time_seconds and the inference duration histogram measure the
+    whole request, its wait for the batch included.
+    """
+    is_async = inspect.iscoroutinefunction(original_handler)
+    item_model = _batch_item_model(getattr(original_handler, "__self__", None))
+    if item_model is not None:
+        _check_batch_item_model(item_model, input_model)
+
+    async def handler(input: input_model):
+        try:
+            dict_input = input.model_dump()
+        except:
+            dict_input = input.dict()
+
+        item = input
+        if item_model is not None:
+            try:
+                item = item_model(**dict_input)
+            except ValidationError as e:
+                raise RequestValidationError(e.errors(), body=dict_input) from e
+
+        start_time = time.time()
+        try:
+            result = await batcher.submit(item)
+        except BatchError as e:
+            # Every caller of the failed batch gets its own BatchError, but
+            # they share its cause: it is never raised as is, so its traceback
+            # does not pick up the frames of each request. The batcher logged
+            # it once, with its traceback: each request logs a short line.
+            error = e.__cause__ if isinstance(e.__cause__, Exception) else e
+            logging.error(
+                "batched request failed: %s",
+                e,
+                extra={"predictor": class_name},
+            )
+            if isinstance(error, _HANDLED_ERRORS) and not isinstance(
+                error, BadRequestError
+            ):
+                raise _copy_error(error) from error
+            # Any other error the whole batch raised may quote the input of
+            # another request in it (a BadRequestError, a ValueError on its
+            # text...), so this one gets a generic message and no traceback.
+            return ErrorResponse(
+                message=(
+                    "The batch of this request failed: predict_batch raised "
+                    f"{type(error).__name__} for the whole batch"
+                ),
+            ).to_json_response()
+        except BatcherClosedError as e:
+            # The batcher is closed or stopped, e.g. during a shutdown: the
+            # request may be retried elsewhere.
+            raise WorkerUnavailableError(class_name, str(e)) from e
+        end_time = time.time() - start_time
+        error = result if isinstance(result, Exception) else None
+
+        if error is not None:
+            if isinstance(error, _HANDLED_ERRORS):
+                # Answered by its exception handler from its message, never
+                # from its traceback. A copy: predict_batch may return the
+                # same instance for several items.
+                raise _copy_error(error) from error
+            # Logged there; a WorkerPredictionError keeps the predictor's own
+            # message and traceback.
+            return _item_error_response(
+                error, return_traceback, class_name
+            ).to_json_response()
+
+        inference_duration_histogram.record(
+            end_time * 1000, {"predictor": class_name, "async": is_async}
+        )
+        return response_model(
+            inference_time_seconds=end_time,
+            input=dict_input if return_input else None,
+            result=result,
+        )
+
+    return handler
+
+
+def _copy_error(error: Exception) -> Exception:
+    """A copy of error with its type, arguments and attributes, for one caller."""
+    copy = type(error).__new__(type(error))
+    copy.__dict__.update(error.__dict__)
+    copy.args = error.args
+    return copy
+
+
+def _check_batch_item_model(item_model: type, input_model: type) -> None:
+    """Fail at startup if a request can never build the predict_batch item.
+
+    Each request is validated with predict's request model, then built into
+    the item of predict_batch from those fields, so every required field of
+    the item must be a parameter of predict. The other mismatches only warn.
+    """
+    missing = [
+        name
+        for name, field in item_model.model_fields.items()
+        if field.is_required() and name not in input_model.model_fields
+    ]
+    if missing:
+        raise TypeError(
+            f"The items of predict_batch ({item_model.__name__}) require "
+            f"{', '.join(missing)}, which predict does not take: every batched "
+            "request would be rejected"
+        )
+    dropped = [
+        name for name in input_model.model_fields if name not in item_model.model_fields
+    ]
+    if dropped:
+        logging.warning(
+            "predict takes %s, which the items of predict_batch (%s) do not: "
+            "batched requests drop them",
+            ", ".join(dropped),
+            item_model.__name__,
+        )
+    defaulted = [
+        name for name in item_model.model_fields if name not in input_model.model_fields
+    ]
+    if defaulted:
+        logging.warning(
+            "The items of predict_batch (%s) take %s, which predict does not: "
+            "batched requests always use their default",
+            item_model.__name__,
+            ", ".join(defaulted),
+        )
+
+
+def _batch_item_model(predictor: Any) -> Optional[type]:
+    """The pydantic model of the items of the predictor's predict_batch override.
+
+    None when the predictor does not override predict_batch, a duck-typed one
+    without BasePredictor included: run_predict_batch then loops over predict.
+    An override must take a list of a pydantic model, ``List[Item]`` or
+    ``Sequence[Item]``, since each request is turned into one Item; any other
+    signature raises a TypeError, so the route fails at startup rather than on
+    every request.
+    """
+    if predictor is None or not overrides_predict_batch(predictor):
+        return None
+    predict_batch = predictor.predict_batch
+    parameters = list(signature(predict_batch).parameters)
+    hint = get_type_hints(predict_batch).get(parameters[0]) if parameters else None
+    args = get_args(hint)
+    if (
+        get_origin(hint) in (list, collections.abc.Sequence)
+        and len(args) == 1
+        and isinstance(args[0], type)
+        and issubclass(args[0], BaseModel)
+    ):
+        return args[0]
+    raise TypeError(
+        f"{type(predictor).__name__}.predict_batch must take a list of a pydantic "
+        f"model, e.g. List[Item], to batch requests: got {hint!r}"
+    )
+
+
 # TODO: Maybe the return is not correct: class_name,input_model
 # It is only used to create the input model
 # class_name must be resolved outside of this function
@@ -350,8 +572,15 @@ def _check_predict_batch_override(predict_batch):
 
 
 def overrides_predict_batch(predictor: BasePredictor) -> bool:
-    """Whether the predictor's class, or a parent of it, overrides predict_batch."""
-    return type(predictor).predict_batch is not BasePredictor.predict_batch
+    """Whether the predictor's class, or a parent of it, overrides predict_batch.
+
+    A duck-typed predictor, not a BasePredictor, overrides it when it defines
+    one.
+    """
+    predict_batch = getattr(
+        type(predictor), "predict_batch", BasePredictor.predict_batch
+    )
+    return predict_batch is not BasePredictor.predict_batch
 
 
 async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List[Any]:
