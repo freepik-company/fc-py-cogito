@@ -32,7 +32,6 @@ It prints a JSON report and exits 1 if any check fails.
 """
 
 import argparse
-import asyncio
 import json
 import os
 import subprocess
