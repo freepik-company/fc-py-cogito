@@ -940,3 +940,73 @@ def test_aclose_without_drain_does_not_wait_for_a_blocking_callable():
         return await asyncio.to_thread(finished.wait, TIMEOUT)
 
     assert asyncio.run(main())
+
+
+def test_on_batch_gets_each_batch_and_how_long_its_submissions_queued():
+    predictor = FakeAsyncPredictor()
+    observed = []
+
+    async def main():
+        async with Batcher(
+            predictor.predict_batch,
+            max_batch_size=3,
+            max_wait_ms=50,
+            on_batch=observed.append,
+        ) as batcher:
+            # A full batch, then a partial one flushed by max_wait_ms.
+            return await _submit_all(batcher, range(5))
+
+    assert asyncio.run(main()) == [0, 2, 4, 6, 8]
+    assert [len(waits) for waits in observed] == [3, 2]
+    assert all(0 <= wait < TIMEOUT for waits in observed for wait in waits)
+    # The partial batch waited out max_wait_ms for its first submission.
+    assert observed[1][0] >= 0.05
+
+
+def test_on_batch_leaves_out_callers_cancelled_while_queued():
+    predictor = FakeAsyncPredictor()
+    observed = []
+
+    async def main():
+        release = asyncio.Event()
+
+        async def predict_batch(inputs):
+            await release.wait()
+            return await predictor.predict_batch(inputs)
+
+        async with Batcher(
+            predict_batch,
+            max_batch_size=3,
+            max_wait_ms=600_000,
+            on_batch=observed.append,
+        ) as batcher:
+            running = [asyncio.ensure_future(batcher.submit(i)) for i in (1, 2, 3)]
+            await asyncio.sleep(0.01)
+            queued = [asyncio.ensure_future(batcher.submit(i)) for i in (4, 5, 6, 7, 8)]
+            await asyncio.sleep(0)
+            for caller in queued[:2]:
+                caller.cancel()
+            release.set()
+            await asyncio.wait_for(asyncio.gather(*running, *queued[2:]), TIMEOUT)
+
+    asyncio.run(main())
+    assert [len(waits) for waits in observed] == [3, 3]
+
+
+def test_an_on_batch_that_raises_fails_no_batch():
+    predictor = FakeAsyncPredictor()
+
+    def on_batch(waits):
+        raise RuntimeError("metrics are down")
+
+    async def main():
+        async with Batcher(
+            predictor.predict_batch,
+            max_batch_size=2,
+            max_wait_ms=600_000,
+            on_batch=on_batch,
+        ) as batcher:
+            return await _submit_all(batcher, range(4))
+
+    assert asyncio.run(main()) == [0, 2, 4, 6]
+    assert predictor.batches == [[0, 1], [2, 3]]

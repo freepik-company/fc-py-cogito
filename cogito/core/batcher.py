@@ -10,6 +10,10 @@ _logger = logging.getLogger(__name__)
 
 BatchCallable = Callable[[List[Any]], Union[List[Any], Awaitable[List[Any]]]]
 
+# Told of each batch about to run: how long each of its submissions waited in
+# the queue, in seconds, in batch order.
+BatchObserver = Callable[[List[float]], None]
+
 _Entry = Tuple[Any, asyncio.Future, float]
 
 
@@ -64,6 +68,12 @@ class Batcher:
     on, in-process or inside a worker. Once that loop is closed, or its consumer
     has stopped, the next submit() starts over on the caller's loop; while it is
     still running, submit() from another loop raises RuntimeError.
+
+    on_batch, if given, is called on the event loop right before each batch
+    runs, with how long each of its submissions waited in the queue, in seconds:
+    from submit() to the dispatch of its batch. A submission cancelled while
+    queued is not in it. It must not block; whatever it raises is logged and
+    ignored, so it never fails a batch.
     """
 
     def __init__(
@@ -73,6 +83,7 @@ class Batcher:
         max_batch_size: int,
         max_wait_ms: float,
         max_queue_size: Optional[int] = None,
+        on_batch: Optional[BatchObserver] = None,
     ):
         if max_batch_size < 1:
             raise ValueError("max_batch_size must be at least 1")
@@ -90,6 +101,7 @@ class Batcher:
             None if max_queue_size is None else max_batch_size + max_queue_size
         )
         self._in_flight = 0
+        self._on_batch = on_batch
         self._name = _callable_name(predict_batch)
         self._loop: Optional[asyncio.AbstractEventLoop] = None
         self._queue: Optional[asyncio.Queue] = None
@@ -249,6 +261,7 @@ class Batcher:
 
     async def _dispatch(self, batch: List[_Entry]) -> None:
         items = [item for item, _, _ in batch]
+        self._observe(batch)
         # The callable runs in its own task, so a CancelledError it raises fails
         # this batch only, while a cancellation of the consumer itself (aclose or
         # the shutdown of its loop) still stops it: wait() raises it here.
@@ -284,6 +297,17 @@ class Batcher:
             # Raised on the loop's thread, it may be a real Ctrl+C or exit rather
             # than the callable's: once its callers know, let it stop the loop.
             raise value
+
+    def _observe(self, batch: List[_Entry]) -> None:
+        if self._on_batch is None:
+            return
+        now = asyncio.get_running_loop().time()
+        try:
+            self._on_batch([now - submitted for _, _, submitted in batch])
+        except Exception:
+            _logger.warning(
+                "on_batch raised for a batch of %d", len(batch), exc_info=True
+            )
 
     async def _call(self, items: List[Any]) -> Tuple[bool, Any, bool]:
         """
