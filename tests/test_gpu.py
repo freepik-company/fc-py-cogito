@@ -274,6 +274,12 @@ def torch_error(module, name="OutOfMemoryError"):
         RuntimeError("CUDA error: out of memory\nCUDA kernel errors might be ..."),
         RuntimeError("cuda out of memory"),
         RuntimeError("step 3 failed:\n  CUDA out of memory. Tried to allocate 2 GiB"),
+        # A traceback re-raised in the message, as torch's ExceptionWrapper does.
+        RuntimeError("Caught in replica 0.\nRuntimeError: CUDA out of memory. ..."),
+        RuntimeError(
+            "backend='inductor' raised:\nOutOfMemoryError: CUDA out of memory"
+        ),
+        RuntimeError("torch.OutOfMemoryError: CUDA error: out of memory"),
     ],
 )
 def test_is_cuda_out_of_memory(error):
@@ -291,6 +297,7 @@ def test_is_cuda_out_of_memory(error):
         # Only quoting the message, e.g. echoing a request input.
         ValueError("unsupported prompt: CUDA out of memory"),
         RuntimeError("expected 'CUDA error: out of memory' in the log"),
+        ValueError("bad prompt: RuntimeError: CUDA out of memory"),
     ],
 )
 def test_is_not_cuda_out_of_memory(error):
@@ -331,10 +338,9 @@ OOM = RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
     "error",
     [
         raised_from(ValueError("predict failed"), cause=OOM, context=OOM),
-        raised_from(ValueError("predict failed"), context=OOM),
         raised_from(
             ValueError("outer"),
-            cause=raised_from(KeyError("inner"), context=torch_error("torch")("x")),
+            cause=raised_from(KeyError("inner"), cause=torch_error("torch")("x")),
         ),
         # The chain Python prints: __cause__ wins over __context__.
         raised_from(ValueError("outer"), cause=OOM, context=ValueError("other")),
@@ -344,18 +350,43 @@ def test_is_cuda_out_of_memory_follows_the_chain(error):
     assert is_cuda_out_of_memory(error)
 
 
-def test_is_cuda_out_of_memory_skips_a_suppressed_context():
-    error = raised_from(
-        ValueError("predict failed"), context=OOM, suppress_context=True
-    )
-
+@pytest.mark.parametrize(
+    "error",
+    [
+        # Raised while handling an out-of-memory error, e.g. in a fallback.
+        raised_from(ValueError("bad item"), context=OOM),
+        raised_from(ValueError("bad item"), context=torch_error("torch")("x")),
+        raised_from(ValueError("predict failed"), context=OOM, suppress_context=True),
+    ],
+)
+def test_is_cuda_out_of_memory_does_not_follow_the_context(error):
     assert not is_cuda_out_of_memory(error)
+
+
+class BrokenStr(Exception):
+    def __str__(self):
+        raise AttributeError("cannot render")
+
+
+def test_is_cuda_out_of_memory_walks_past_a_broken_str():
+    assert is_cuda_out_of_memory(raised_from(BrokenStr(), cause=OOM))
+
+
+class Falsy(RuntimeError):
+    def __bool__(self):
+        return False
+
+
+def test_is_cuda_out_of_memory_follows_a_falsy_cause():
+    oom = Falsy(OOM.args[0])
+
+    assert is_cuda_out_of_memory(raised_from(ValueError("predict failed"), cause=oom))
 
 
 def test_a_fatal_cuda_error_later_in_the_chain_takes_precedence():
     fault = raised_from(
         RuntimeError("CUDA error: an illegal memory access was encountered"),
-        context=OOM,
+        cause=OOM,
     )
 
     assert not is_cuda_out_of_memory(fault)
@@ -389,6 +420,15 @@ def test_message_types_restrict_the_message_match_per_link():
     assert is_cuda_out_of_memory(wrapped, message_types=(RuntimeError,))
     assert not is_cuda_out_of_memory(echoed, message_types=(RuntimeError,))
     assert is_cuda_out_of_memory(torch_oom, message_types=(RuntimeError,))
+
+
+def test_message_types_restrict_the_fatal_check_per_link():
+    echoed_fault = raised_from(
+        ValueError("bad prompt: cuda an illegal memory access was encountered"),
+        cause=OOM,
+    )
+
+    assert is_cuda_out_of_memory(echoed_fault, message_types=(RuntimeError,))
 
 
 def test_describe_memory_cap():

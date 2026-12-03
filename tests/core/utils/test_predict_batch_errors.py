@@ -278,6 +278,15 @@ class TestBatchFailures(unittest.TestCase):
         self.assertTrue(fails_the_batch(wrapped))
         self.assertFalse(fails_the_batch(echoed))
 
+    def test_an_error_raised_while_handling_an_out_of_memory_error_is_an_item_error(
+        self,
+    ):
+        # E.g. one bad item failing in a per-item fallback after an OOM.
+        in_fallback = ValueError("bad item")
+        in_fallback.__context__ = OutOfMemoryError(CUDA_OOM)
+
+        self.assertFalse(fails_the_batch(in_fallback))
+
     def test_a_fatal_cuda_message_without_a_faulted_context_is_an_item_error(self):
         with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=False):
             self.assertFalse(fails_the_batch(RuntimeError(CUDA_FAULT)))
