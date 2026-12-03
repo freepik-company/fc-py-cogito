@@ -1616,6 +1616,18 @@ python scripts/validate_mig_isolation.py
 
 It places two predictors with `isolation: mig` through the gateway's own `build_worker_specs`, `faulty` on the smallest instance of a GPU and `sibling` on the next one of the same GPU, and prints a JSON report. It checks that the instances are listed in the inventory and on `/resources`, that the two predictors are on the same physical GPU in different GPU instances (isolation between GPUs would prove nothing), that each worker runs with `CUDA_VISIBLE_DEVICES=MIG-<uuid>` of its own instance and without CUDA MPS, and that a real illegal memory access in `faulty` fails its request with a `GPUFaultError` and restarts its worker, while `sibling` keeps serving on the same process with the tensor it allocated at setup intact. It exits with 1 if a check fails.
 
+#### Validating MPS Fault Recovery on a Real GPU
+
+`scripts/validate_mps_fault_recovery.py` checks that a fatal fault under CUDA MPS restarts every worker on the GPU, on a host with an NVIDIA GPU (Volta or newer), CUDA and `torch`, from a checkout with cogito installed (`pip install -e ".[gpu]"`):
+
+```bash
+nvidia-cuda-mps-control -d                     # start the MPS control daemon
+python scripts/validate_mps_fault_recovery.py
+echo quit | nvidia-cuda-mps-control            # stop it
+```
+
+It places two predictors on the first GPU (`gpus: 0.5`, `gpu_memory: 0.4`, `gpu_compute: 50`) through the gateway's own `build_worker_specs` and prints a JSON report. It checks that both workers are served by MPS with their memory cap and compute share, that a real illegal memory access in `faulty`, made while `sibling` runs a long request on the GPU, fails `faulty`'s request with a `GPUFaultError` and `sibling`'s request with an error instead of a hang, that both workers are restarted on new processes while the supervisor reports not ready, that the fault is counted once, and that both predictors serve again. It exits with 1 if a check fails.
+
 #### Benchmarking Predictors Sharing a GPU
 
 `scripts/benchmark_gpu_sharing.py` measures what sharing costs: 2 and 3 predictors on one GPU against each of them alone on it, on the same host. It needs an NVIDIA GPU, CUDA, `torch` and `torchvision`, and a checkout with cogito installed (`pip install -e ".[gpu]"`). The predictors are torchvision models (`resnet50`, `vit_b_16`, `convnext_tiny`) in fp16 with random weights, so nothing is downloaded:
