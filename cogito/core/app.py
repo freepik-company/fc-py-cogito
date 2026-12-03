@@ -227,28 +227,26 @@ class Application:
                 )
             batching = _enabled_batching(predictor)
         if batching is not None:
-            missing = [
-                field
-                for field in ("max_batch_size", "max_wait_ms")
-                if getattr(batching, field) is None
-            ]
-            if missing:
-                raise ValueError(
-                    f"predictor '{predictors[0].name}' enables batching without "
-                    f"{' and '.join(f'batching.{field}' for field in missing)}"
-                )
+            # BatchingConfig already requires max_batch_size and max_wait_ms
+            # when batching is enabled.
             self._batcher = Batcher(
                 functools.partial(run_predict_batch, model),
                 max_batch_size=batching.max_batch_size,
                 max_wait_ms=batching.max_wait_ms,
                 # The batched handler does not take the server.threads
-                # semaphore. The batcher accepts max_batch_size plus the larger
-                # of server.threads and max_batch_size requests in flight, the
-                # running batch included, so a full batch can always queue up
-                # behind the running one. A request past that is answered with
-                # 429.
-                max_queue_size=max(
-                    self.config.cogito.get_server_threads, batching.max_batch_size
+                # semaphore. The batcher accepts max_batch_size plus
+                # batching.max_queue_size requests in flight, the running batch
+                # included. Unset, the queue takes the larger of the
+                # predictor's threads (server.threads when it sets none) and
+                # max_batch_size, so a full batch can always queue up behind the
+                # running one. A request past that is answered with 429.
+                max_queue_size=(
+                    batching.max_queue_size
+                    if batching.max_queue_size is not None
+                    else max(
+                        self.config.cogito.get_server_threads,
+                        batching.max_batch_size,
+                    )
                 ),
             )
 
