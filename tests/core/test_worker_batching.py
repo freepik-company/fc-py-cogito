@@ -112,7 +112,7 @@ BATCH_PREDICTORS = {
     "cogito_batching_items_predictor": """
         from typing import List
 
-        from pydantic import BaseModel, ConfigDict, Field, field_validator
+        from pydantic import AliasPath, BaseModel, ConfigDict, Field, field_validator
 
         from cogito import BasePredictor
 
@@ -172,6 +172,21 @@ BATCH_PREDICTORS = {
 
             def predict_batch(self, items: List[ForbidItem]) -> List[str]:
                 return [item.prompt for item in items]
+
+
+        class PathItem(BaseModel):
+            value: int = Field(0, validation_alias=AliasPath("payload", "value"))
+
+
+        class PathPredictor(BasePredictor):
+            def setup(self):
+                pass
+
+            def predict(self, payload: dict) -> int:
+                return payload["value"]
+
+            def predict_batch(self, items: List[PathItem]) -> List[int]:
+                return [item.value for item in items]
 
 
         class PrefixPredictor(BasePredictor):
@@ -561,6 +576,8 @@ def test_an_unavailable_worker_that_fails_the_batch_reaches_each_request_as_503(
         ("PrefixPredictor", {"prompt": "cat"}, "x-cat"),
         # The item forbids extra fields: seed is dropped before building it.
         ("ForbidPredictor", {"prompt": "cat", "seed": 7}, "cat"),
+        # The value comes through an AliasPath into the payload input.
+        ("PathPredictor", {"payload": {"value": 5}}, 5),
     ],
 )
 def test_the_item_is_validated_once_from_the_request_inputs(

@@ -9,7 +9,14 @@ from typing import List
 
 import pytest
 from fastapi.exceptions import RequestValidationError
-from pydantic import AliasChoices, BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
 from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2 import CogitoConfig
@@ -435,14 +442,43 @@ class AliasedItem(BaseModel):
     name: str
     value: int = Field(0, alias="v")
     seed: int = Field(0, validation_alias=AliasChoices("seed_value", "s"))
+    # An AliasPath reads into a top-level input: that input is kept.
+    steps: int = Field(0, validation_alias=AliasPath("opts", "steps"))
+    scale: int = Field(
+        0, validation_alias=AliasChoices("scale", AliasPath("config", "scale"))
+    )
 
 
 def test_batch_item_inputs_keeps_the_item_fields_and_their_aliases():
-    inputs = {"name": "a", "v": 1, "s": 2, "seed_value": 3, "extra": 4}
+    inputs = {
+        "name": "a",
+        "v": 1,
+        "s": 2,
+        "seed_value": 3,
+        "opts": {"steps": 4},
+        "config": {"scale": 5},
+        "extra": 6,
+    }
 
     assert batch_item_inputs(AliasedItem, inputs) == {
         "name": "a",
         "v": 1,
         "s": 2,
         "seed_value": 3,
+        "opts": {"steps": 4},
+        "config": {"scale": 5},
+    }
+
+
+class AllowItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+
+
+def test_batch_item_inputs_keeps_every_input_of_an_item_that_allows_extras():
+    # predict_batch may read them from item.model_extra.
+    assert batch_item_inputs(AllowItem, {"name": "a", "seed": 1}) == {
+        "name": "a",
+        "seed": 1,
     }

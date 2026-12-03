@@ -537,6 +537,58 @@ def test_a_predict_parameter_the_item_lacks_is_dropped_before_building_it():
     assert predictor.batch_calls == [[ForbidItem(text="ab")]]
 
 
+class AliasedItem(BaseModel):
+    length: int = Field(alias="text_length")
+
+
+def test_a_required_item_field_filled_by_its_alias_passes_the_startup_check(
+    caplog,
+):
+    class AliasBatch(SyncPredict):
+        def predict(self, text_length: int) -> Result:
+            return Result(length=text_length)
+
+        def predict_batch(self, inputs: List[AliasedItem]) -> List[Result]:
+            return [Result(length=item.length) for item in inputs]
+
+    with caplog.at_level("WARNING"):
+        handler, _ = _batched(AliasBatch(), max_batch_size=1)
+    request = handler.__annotations__["input"](text_length=4)
+
+    response = asyncio.run(asyncio.wait_for(handler(request), TIMEOUT))
+
+    assert response.result.length == 4
+    # Neither dropped nor defaulted: the alias matches.
+    assert "predict_batch" not in caplog.text
+
+
+class AllowItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    text: str
+
+
+def test_an_item_that_allows_extras_gets_every_predict_parameter(caplog):
+    class AllowBatch(SyncPredict):
+        def predict(self, text: str, times: int = 1) -> Result:
+            return Result(length=len(text) * times)
+
+        def predict_batch(self, inputs: List[AllowItem]) -> List[Result]:
+            return [
+                Result(length=len(item.text) * item.model_extra["times"])
+                for item in inputs
+            ]
+
+    with caplog.at_level("WARNING"):
+        handler, _ = _batched(AllowBatch(), max_batch_size=1)
+    request = handler.__annotations__["input"](text="ab", times=3)
+
+    response = asyncio.run(asyncio.wait_for(handler(request), TIMEOUT))
+
+    assert response.result.length == 6
+    assert "batched requests drop them" not in caplog.text
+
+
 def test_an_unexpected_batcher_error_is_not_answered_as_an_unavailable_worker(
     monkeypatch,
 ):
