@@ -145,6 +145,16 @@ class WrongLengthWithError(PredictOnly):
         return [self.error]
 
 
+class RaisesFromBatch(PredictOnly):
+    """An override that raises the error it was built with."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+
+    def predict_batch(self, inputs: List[Item]) -> List[Result]:
+        raise self.error
+
+
 class ReturnsFromPredict(PredictOnly):
     """A predict that returns the error it was built with for "boom"."""
 
@@ -290,6 +300,25 @@ class TestBatchFailures(unittest.TestCase):
         self.assertIsNone(oom.exception.gpu_memory_limit)
         self.assertIn("RuntimeError: CUDA out of memory", oom.exception.traceback)
         self.assertIn(f"fatal GPU fault: {CUDA_FAULT}", str(fault.exception))
+
+    def test_raised_by_an_override_raw_cuda_errors_are_wrapped(self):
+        oom, fault = RuntimeError(CUDA_OOM), RuntimeError(CUDA_FAULT)
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            with self.assertRaises(PredictorOutOfMemoryError) as oom_error:
+                run(RaisesFromBatch(oom), ITEMS)
+            with self.assertRaises(GPUFaultError) as fault_error:
+                run(RaisesFromBatch(fault), ITEMS)
+
+        self.assertIs(oom_error.exception.__cause__, oom)
+        self.assertEqual(oom_error.exception.predictor, "RaisesFromBatch")
+        self.assertIs(fault_error.exception.__cause__, fault)
+
+    def test_other_errors_raised_by_an_override_propagate_as_they_are(self):
+        for error in (ValueError("bug"), BadRequestError("bad batch")):
+            with self.subTest(error=repr(error)):
+                with self.assertRaises(type(error)) as raised_error:
+                    run(RaisesFromBatch(error), ITEMS)
+                self.assertIs(raised_error.exception, error)
 
     def test_the_wrapped_errors_get_their_registered_responses(self):
         app = FastAPI()

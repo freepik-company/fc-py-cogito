@@ -372,11 +372,17 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     instance as the result of an item, and an Exception that predict raises for
     an input becomes the result of that input. batch_item_responses turns them
     into one error per failed item. The errors of fails_the_batch, returned or
-    raised, are raised instead and fail the whole batch.
+    raised by predict_batch or by predict, are raised instead and fail the
+    whole batch, a raw CUDA error wrapped as the worker client raises it. Any
+    other error that predict_batch raises propagates as it is.
     """
     inputs = list(inputs)
     if overrides_predict_batch(predictor):
-        results = await _call(predictor.predict_batch, inputs)
+        try:
+            results = await _call(predictor.predict_batch, inputs)
+        except Exception as e:
+            _raise_if_batch_failure(predictor, e)
+            raise
         if isinstance(results, collections.abc.Sequence) and not isinstance(
             results, (str, bytes)
         ):
