@@ -8,16 +8,13 @@ import textwrap
 import time
 
 import pytest
-from fastapi import FastAPI
 
 from cogito.api import handlers
 from cogito.core import gateway, worker
 from cogito.core.app import Application, _paths_may_overlap
 from cogito.core.batcher import Batcher
 from cogito.core.config.file import ConfigFile
-from cogito.core.exceptioin_handlers import too_many_requests_exception_handler
 from cogito.core.exceptions import (
-    NoThreadsAvailableError,
     WorkerPredictionError,
     WorkerTimeoutError,
     WorkerUnavailableError,
@@ -106,9 +103,14 @@ def test_out_of_memory_in_a_route_is_answered_with_the_predictor_and_its_cap(
     }
 
 
-def test_a_full_batcher_queue_is_answered_with_429_instead_of_waiting():
-    # Load test through ASGI: a burst against a batch of 2 that stays blocked
-    # and a queue of 3 gets 429 at once for everything beyond them.
+def test_a_full_batcher_queue_is_answered_with_429_instead_of_waiting(
+    tmp_path, echo_predictor, no_workers
+):
+    # Load test through the Application's own exception handlers: a burst
+    # against a batch of 2 that stays blocked and a queue of 3 gets 429 at once
+    # for everything beyond those 5.
+    app = Application(write_v2_config(tmp_path)).app
+
     async def scenario():
         started = asyncio.Event()
         release = asyncio.Event()
@@ -121,30 +123,21 @@ def test_a_full_batcher_queue_is_answered_with_429_instead_of_waiting():
         batcher = Batcher(
             predict_batch, max_batch_size=2, max_wait_ms=0, max_queue_size=3
         )
-        app = FastAPI()
-        app.add_exception_handler(
-            NoThreadsAvailableError, too_many_requests_exception_handler
-        )
 
-        @app.post("/v1/predict")
-        async def predict(payload: dict):
+        @app.post("/v1/batched")
+        async def batched(payload: dict):
             return {"result": await batcher.submit(payload["value"])}
 
         accepted = [
-            asyncio.create_task(post(app, "/v1/predict", {"value": n}))
-            for n in range(2)
+            asyncio.create_task(post(app, "/v1/batched", {"value": n}))
+            for n in range(5)
         ]
         await asyncio.wait_for(started.wait(), 5)
-        accepted += [
-            asyncio.create_task(post(app, "/v1/predict", {"value": n}))
-            for n in range(2, 5)
-        ]
-        for _ in range(20):
-            await asyncio.sleep(0)
+        await until(lambda: batcher._in_flight == 5)
         # Answered while the batch is still blocked: they did not wait for it.
         rejected = await asyncio.wait_for(
             asyncio.gather(
-                *(post(app, "/v1/predict", {"value": n}) for n in range(5, 15))
+                *(post(app, "/v1/batched", {"value": n}) for n in range(5, 15))
             ),
             5,
         )
@@ -157,11 +150,21 @@ def test_a_full_batcher_queue_is_answered_with_429_instead_of_waiting():
 
     assert [status for status, _ in rejected] == [429] * 10
     assert json.loads(rejected[0][1]) == {
-        "detail": "There are no threads available to process the request."
+        "detail": "The batch queue is full: try again later."
     }
     assert [(status, json.loads(body)) for status, body in served] == [
         (200, {"result": n}) for n in range(5)
     ]
+
+
+async def until(condition, timeout=5):
+    """Yield to the event loop until condition() holds; fail after timeout."""
+
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), timeout)
 
 
 ECHO_PREDICTOR = textwrap.dedent(

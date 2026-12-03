@@ -5,6 +5,7 @@ from fastapi.encoders import jsonable_encoder
 
 from cogito.core.exceptions import (
     BadRequestError,
+    BatcherQueueFullError,
     NoThreadsAvailableError,
     PredictorOutOfMemoryError,
     WorkerTimeoutError,
@@ -28,13 +29,13 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 async def too_many_requests_exception_handler(
     request: Request, exc: NoThreadsAvailableError
 ):
+    if isinstance(exc, BatcherQueueFullError):
+        detail = "The batch queue is full: try again later."
+    else:
+        detail = "There are no threads available to process the request."
     return JSONResponse(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-        content=jsonable_encoder(
-            {
-                "detail": "There are no threads available to process the request.",
-            }
-        ),
+        content=jsonable_encoder({"detail": detail}),
     )
 
 
