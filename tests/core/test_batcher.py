@@ -753,12 +753,9 @@ def test_submissions_queued_while_a_batch_runs_go_out_together():
     served, batches = asyncio.run(main())
 
     assert served == [0, 2, 6, 8, 10]
-    assert batches[0] == [0]
-    # The cancelled caller is never dispatched, the others once each.
-    assert sorted(sum(batches, [])) == [0, 1, 3, 4, 5]
-    assert all(len(batch) <= 3 for batch in batches)
-    # Already due, they go out together rather than one per batch.
-    assert len(batches) == 3
+    # Already due, they go out together up to max_batch_size, and the caller
+    # cancelled while queued takes no slot: not [[0], [1, 3], [4, 5]].
+    assert batches == [[0], [1, 3, 4], [5]]
 
 
 @pytest.mark.parametrize("blocking", [False, True])
