@@ -1358,6 +1358,7 @@ This section documents the core classes and methods available in the Cogito SDK 
   - [Degraded Mode and Out-of-Memory Errors](#degraded-mode-and-out-of-memory-errors)
   - [Validating GPU Limits on a Real GPU](#validating-gpu-limits-on-a-real-gpu)
   - [Validating MIG Isolation on a Real GPU](#validating-mig-isolation-on-a-real-gpu)
+  - [Benchmarking Predictors Sharing a GPU](#benchmarking-predictors-sharing-a-gpu)
 
 ### Prediction Module
 
@@ -1614,3 +1615,17 @@ python scripts/validate_mig_isolation.py
 ```
 
 It places two predictors with `isolation: mig` through the gateway's own `build_worker_specs`, `faulty` on the smallest instance of a GPU and `sibling` on the next one of the same GPU, and prints a JSON report. It checks that the instances are listed in the inventory and on `/resources`, that the two predictors are on the same physical GPU in different GPU instances (isolation between GPUs would prove nothing), that each worker runs with `CUDA_VISIBLE_DEVICES=MIG-<uuid>` of its own instance and without CUDA MPS, and that a real illegal memory access in `faulty` fails its request with a `GPUFaultError` and restarts its worker, while `sibling` keeps serving on the same process with the tensor it allocated at setup intact. It exits with 1 if a check fails.
+
+#### Benchmarking Predictors Sharing a GPU
+
+`scripts/benchmark_gpu_sharing.py` measures what sharing costs: 2 and 3 predictors on one GPU against each of them alone on it, on the same host. It needs an NVIDIA GPU, CUDA, `torch` and `torchvision`, and a checkout with cogito installed (`pip install -e ".[gpu]"`). The predictors are torchvision models (`resnet50`, `vit_b_16`, `convnext_tiny`) in fp16 with random weights, so nothing is downloaded:
+
+```bash
+python scripts/benchmark_gpu_sharing.py > no-mps.json   # without CUDA MPS
+nvidia-cuda-mps-control -d                              # start the MPS control daemon
+python scripts/benchmark_gpu_sharing.py > mps.json      # with CUDA MPS
+echo quit | nvidia-cuda-mps-control                     # stop it
+python scripts/benchmark_gpu_sharing.py --table no-mps.json mps.json
+```
+
+Each scenario starts `cogito-cli run` with its own config v2 and loads every predictor's route at once, at a fixed concurrency: `dedicated-<model>` (the whole GPU, the baseline), `shared-2` (`gpus: 0.5`, `gpu_memory: 0.4`, `gpu_compute: 50`), `shared-3` (`gpus: 0.33`, `gpu_memory: 0.3`, `gpu_compute: 33`) and `overshoot`, `shared-3` while one request makes `resnet50` allocate beyond its cap: it must get a 500 naming the predictor and its cap while the others keep answering. Scenarios run `--repeats` times (3 by default), interleaved, and the report takes the medians: latency p50/p95/p99, requests per second, the ratios to the dedicated baseline and the peak GPU memory. `--table` renders the reports as markdown. Only requests that finish within the measured seconds count. A scenario that fails to run is recorded and the others go on. It exits with 1 if a scenario fails to run, a request fails outside the induced OOM, a worker restarts, or an overshoot check fails.
