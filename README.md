@@ -177,6 +177,18 @@ cogito-cli predict --predictor sdxl --payload '{"prompt": "a red bicycle"}'
 
 With a single predictor `--predictor` can be left out. Predictions outside the server run the predictor in the CLI's own process, so the selected predictor must not declare GPU resources (`gpus`, `gpu_memory` or `gpu_compute`); serve those with `cogito-cli run`.
 
+#### Running Batch Predictions
+
+```bash
+# One JSON payload per line in in.jsonl, one result per line in out.jsonl
+cogito-cli batch --input in.jsonl --output out.jsonl
+
+# Batches of 16 lines, up to 4 batches at a time, with a named predictor
+cogito-cli batch --predictor sdxl --input in.jsonl --output out.jsonl --batch-size 16 --concurrency 4
+```
+
+See [Batch](#batch) for the output format.
+
 #### Running Training (Optional)
 
 If you've implemented a training class:
@@ -620,6 +632,7 @@ The **Cogito CLI** provides several commands to initialize, scaffold, and run yo
   - [Version](#version)
   - [Train](#train)
   - [Predict](#predict)
+  - [Batch](#batch)
   - [Help](#help)
 ---
 
@@ -985,6 +998,46 @@ cogito-cli [-c config_path] predict [--predictor NAME] --payload JSON_STRING
 - The payload structure depends on your specific predictor implementation
 - The output is formatted as indented JSON for better readability
 - To process the output programmatically, you can pipe the result to tools like `jq`
+
+### Batch
+
+Command: `batch`
+
+**Description:** Run a predictor offline over a JSONL file: one prediction payload per input line, one result per output line, in the same order.
+
+#### Options:
+
+- `--input FILE`: Required. JSONL file with one prediction payload (a JSON object) per line. Empty lines are skipped.
+- `--output FILE`: Required. JSONL file to write, with one result per input line, in the same order. Overwritten if it exists.
+- `--predictor TEXT`: Optional. Name of the predictor to run when the configuration declares several. Defaults to the only predictor when there is one.
+- `--batch-size INTEGER`: Optional. Number of input lines passed to each `predict_batch` call. Default: 8.
+- `--concurrency INTEGER`: Optional. Maximum number of batches predicted at the same time. Default: 1.
+
+#### Usage:
+
+```bash
+cogito-cli [-c config_path] batch --input FILE --output FILE [--predictor NAME] [--batch-size N] [--concurrency N]
+```
+
+**Example:**
+
+```bash
+printf '%s\n' '{"text": "hello"}' '{"text": "world"}' > in.jsonl
+cogito-cli batch --input in.jsonl --output out.jsonl --batch-size 2
+cat out.jsonl
+# {"status": "ok", "result": {...}}
+# {"status": "ok", "result": {...}}
+```
+
+**Behavior:**
+- Selects the predictor as `predict` does, and fails the same way when the selected predictor declares GPU resources
+- Calls the `setup()` method once, before the first batch (warns if not implemented)
+- Reads the input file line by line, without loading it whole, in batches of `--batch-size` lines
+- Calls the predictor's `predict_batch` once per batch or, without a `predict_batch` override, `predict` once per line
+- Predicts up to `--concurrency` batches at a time; a slow batch does not hold back the others, and the output is still written in input order
+- Writes `{"status": "ok", "result": ...}` for a line that succeeded and `{"status": "error", "kind": "bad_request" | "internal", "error": {"message": ...}}` for one that failed, as the server's batch responses do
+- A line that is not valid JSON or not a valid payload gets a `bad_request` error line; a failed item or batch gets `internal` error lines; the job goes on
+- Exits with 1 when the configuration, the predictor's setup or the input/output files fail; failed lines alone do not change the exit code
 
 ---
 
