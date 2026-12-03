@@ -42,24 +42,10 @@ def predictor_threads(config: ConfigFile, predictor) -> int:
 def predictor_batching(predictor) -> Optional[BatchingConfig]:
     """
     The batching config of a v2 predictor, or None if it does not enable it.
-
-    Raises ValueError when it enables batching without max_batch_size or
-    max_wait_ms.
+    BatchingConfig requires max_batch_size and max_wait_ms once enabled.
     """
     batching = predictor.get_batching
-    if batching is None or not batching.enabled:
-        return None
-    missing = [
-        field
-        for field in ("max_batch_size", "max_wait_ms")
-        if getattr(batching, field) is None
-    ]
-    if missing:
-        raise ValueError(
-            f"predictor '{predictor.name}' enables batching without "
-            f"{' and '.join(f'batching.{field}' for field in missing)}"
-        )
-    return batching
+    return batching if batching is not None and batching.enabled else None
 
 
 MPS_LOG_DIRECTORY_ENV = "CUDA_MPS_LOG_DIRECTORY"
