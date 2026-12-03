@@ -7,15 +7,19 @@ forward_to_worker() builds the function a predictor's route calls instead of its
 predict(): same signature, run in the predictor's worker.
 """
 
+import atexit
 import functools
 import importlib
 import inspect
 import logging
+import shutil
+import tempfile
 from typing import Any, Callable, List, Optional
 
 from cogito.core.config.file import ConfigFile
+from cogito.core.exceptions import AllocationError
 from cogito.core.worker import WorkerSpec
-from cogito.gpu import GPUInventory, gpu_inventory
+from cogito.gpu import MPS_PIPE_DIRECTORY_ENV, GPUInventory, gpu_inventory
 from cogito.scheduler import allocate
 
 _logger = logging.getLogger(__name__)
@@ -31,6 +35,21 @@ def predictor_threads(config: ConfigFile, predictor) -> int:
     return config.cogito.server.threads or 1
 
 
+MPS_LOG_DIRECTORY_ENV = "CUDA_MPS_LOG_DIRECTORY"
+
+
+@functools.lru_cache(maxsize=None)
+def _no_mps_directory() -> str:
+    """
+    A private, empty directory no CUDA MPS daemon serves, created once per process
+    and removed at exit. A MIG worker points its MPS pipe and log directories at it,
+    so it never connects to an MPS daemon it would otherwise inherit.
+    """
+    directory = tempfile.mkdtemp(prefix="cogito-no-mps-")
+    atexit.register(shutil.rmtree, directory, ignore_errors=True)
+    return directory
+
+
 def build_worker_specs(
     config: ConfigFile, inventory: Optional[GPUInventory] = None
 ) -> List[WorkerSpec]:
@@ -43,7 +62,16 @@ def build_worker_specs(
     fraction of the device memory, becomes a cap in bytes on the smallest device
     the worker sees, and gpu_compute, a percentage, a share in (0, 1].
 
-    Raises AllocationError when the GPU requests do not fit the inventory.
+    A predictor placed on a MIG instance sees that instance alone, its
+    gpu_memory is a fraction of the instance's memory, and CUDA MPS never serves
+    it (mps False, and its MPS pipe and log directories point to a private
+    directory no daemon serves): the instance has its own compute and memory, so a
+    fatal fault restarts its worker alone.
+
+    Raises AllocationError when the GPU requests do not fit the inventory, and
+    when a predictor with gpus 0 caps the GPUs it inherits while any of them is in
+    MIG mode: CUDA cannot use such a GPU as a whole device, so neither the GPUs it
+    would list nor a cap on their whole memory would be right.
     """
     if inventory is None:
         inventory = gpu_inventory()
@@ -51,13 +79,41 @@ def build_worker_specs(
     placements = allocate(
         {predictor.name: predictor.get_resources.gpus for predictor in predictors},
         inventory,
+        isolation={
+            predictor.name: predictor.get_resources.isolation
+            for predictor in predictors
+        },
+    )
+    any_mig = bool(inventory.mig_devices) or any(
+        device.mig_mode for device in inventory.devices
     )
 
     specs = []
     for predictor in predictors:
         resources = predictor.get_resources
         placement = placements.get(predictor.name)
-        if placement is None:
+        mps = None
+        env = {}
+        if (
+            placement is None
+            and any_mig
+            and (resources.gpu_memory is not None or resources.gpu_compute is not None)
+        ):
+            raise AllocationError(
+                f"Unable to cap predictor {predictor.name!r}: it requests no GPU "
+                f"(gpus 0) but sets gpu_memory or gpu_compute, and a GPU it would "
+                f"inherit is in MIG mode, which CUDA cannot use as a whole device. "
+                f"Give it gpus > 0 to place it, or drop its caps."
+            )
+        if placement is not None and placement.mig is not None:
+            visible = [placement.mig]
+            cuda_visible_devices = placement.cuda_visible_devices
+            mps = False
+            env = {
+                MPS_PIPE_DIRECTORY_ENV: _no_mps_directory(),
+                MPS_LOG_DIRECTORY_ENV: _no_mps_directory(),
+            }
+        elif placement is None:
             visible = inventory.devices
             cuda_visible_devices = None
             if visible and (
@@ -93,6 +149,7 @@ def build_worker_specs(
                 name=predictor.name,
                 class_path=predictor.get_class,
                 cuda_visible_devices=cuda_visible_devices,
+                env=env,
                 concurrency=predictor_threads(config, predictor),
                 gpu_memory_limit=gpu_memory_limit,
                 gpu_compute=(
@@ -100,6 +157,7 @@ def build_worker_specs(
                     if resources.gpu_compute is not None
                     else None
                 ),
+                mps=mps,
             )
         )
     return specs

@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import gc
 import json
 import threading
@@ -17,7 +18,7 @@ from cogito.api.handlers import (
     create_resources_handler,
 )
 from cogito.core.utils import readiness_context
-from cogito.gpu import GPUDevice, GPUInventory, GPUUsage
+from cogito.gpu import GPUDevice, GPUInventory, GPUUsage, MIGDevice
 
 
 def _call_health_check(readiness_file: str):
@@ -181,7 +182,7 @@ def _config(gpus):
         cogito=SimpleNamespace(
             get_predictor_names=list(gpus),
             get_predictor_config=lambda name: SimpleNamespace(
-                get_resources=SimpleNamespace(gpus=gpus[name])
+                get_resources=SimpleNamespace(gpus=gpus[name], isolation=None)
             ),
         )
     )
@@ -225,6 +226,8 @@ def test_resources_on_a_cpu_only_host_lists_no_device(monkeypatch):
             "echo": {
                 "allocation": {
                     "gpus": 0,
+                    "isolation": None,
+                    "mig_instance": None,
                     "devices": [],
                     "cuda_visible_devices": "",
                     "gpu_memory_limit": None,
@@ -274,6 +277,8 @@ def test_resources_in_worker_mode_shows_allocation_and_usage(monkeypatch):
             "name": "NVIDIA L40S",
             "memory": {"total": 48 * GB, "used": 20 * GB, "free": 28 * GB},
             "utilization": {"gpu": 37, "memory": 12},
+            "mig_mode": False,
+            "mig_instances": [],
         },
         {
             "index": 1,
@@ -281,12 +286,16 @@ def test_resources_in_worker_mode_shows_allocation_and_usage(monkeypatch):
             "name": "NVIDIA L40S",
             "memory": {"total": 48 * GB, "used": None, "free": None},
             "utilization": None,
+            "mig_mode": False,
+            "mig_instances": [],
         },
     ]
     predictors = body["predictors"]
     assert predictors["sdxl"] == {
         "allocation": {
             "gpus": 0.5,
+            "isolation": None,
+            "mig_instance": None,
             "devices": [0],
             "cuda_visible_devices": "0",
             "gpu_memory_limit": 24 * GB,
@@ -807,3 +816,110 @@ def test_metrics_tell_a_measured_idle_process_from_one_without_a_sample(
     }
 
     assert utilization == {("gpu_utilization_percent", "idle", "0"): 0}
+
+
+A100_MIG = GPUDevice(0, "GPU-a100", "NVIDIA A100-SXM4-40GB", 40 * GB, mig_mode=True)
+MIG_3G = MIGDevice(
+    parent_index=0,
+    parent_uuid="GPU-a100",
+    uuid="MIG-3g",
+    name="NVIDIA A100-SXM4-40GB MIG 3g.20gb",
+    profile="3g.20gb",
+    total_memory=20 * GB,
+    parent_total_memory=40 * GB,
+    gpu_slices=3,
+    compute_slices=3,
+    gpu_instance_id=2,
+    compute_instance_id=0,
+)
+MIG_INVENTORY = GPUInventory(devices=(A100_MIG,), mig_devices=(MIG_3G,))
+
+
+def _mig_config():
+    resources = SimpleNamespace(gpus=0.45, isolation="mig")
+    return SimpleNamespace(
+        cogito=SimpleNamespace(
+            get_predictor_names=["sdxl"],
+            get_predictor_config=lambda name: SimpleNamespace(get_resources=resources),
+        )
+    )
+
+
+def test_resources_list_mig_instances_and_the_instance_of_a_predictor(monkeypatch):
+    _install_gpus(monkeypatch, MIG_INVENTORY, {0: _gpu({101: 3 * GB}, used=3 * GB)})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "MIG-3g"), 101)])
+
+    body = _call_resources(_mig_config(), supervisor)
+
+    [device] = body["devices"]
+    assert device["mig_mode"] is True
+    assert device["mig_instances"] == [
+        {
+            "uuid": "MIG-3g",
+            "name": "NVIDIA A100-SXM4-40GB MIG 3g.20gb",
+            "profile": "3g.20gb",
+            "memory_total": 20 * GB,
+            "size": 0.5,
+            "gpu_slices": 3,
+            "compute_slices": 3,
+            "gpu_instance_id": 2,
+            "compute_instance_id": 0,
+        }
+    ]
+    assert body["predictors"]["sdxl"] == {
+        "allocation": {
+            "gpus": 0.45,
+            "isolation": "mig",
+            "mig_instance": "MIG-3g",
+            "devices": ["MIG-3g"],
+            "cuda_visible_devices": "MIG-3g",
+            "gpu_memory_limit": None,
+            "gpu_compute": None,
+        },
+        # Its process is read on the GPU of its MIG instance.
+        "usage": {"pid": 101, "gpu_memory_used": 3 * GB},
+    }
+
+
+def test_metrics_of_a_mig_predictor_show_its_instance_share(monkeypatch):
+    _install_gpus(monkeypatch, MIG_INVENTORY, {0: _usage({101: 3 * GB})})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "MIG-3g"), 101)])
+    reader = GPUResourcesReader(_mig_config(), supervisor)
+
+    gauges = _scrape(monkeypatch, reader)
+
+    assert gauges[("gpu_allocated_fraction", "sdxl", "0")] == 0.5
+    assert gauges[("gpu_memory_used_bytes", "sdxl", "0")] == 3 * GB
+
+
+def test_resources_show_a_mig_size_rounded_down_to_what_fits():
+    # 5888/24576 = 0.239583…: shown rounded up, it would no longer fit.
+    mig = dataclasses.replace(
+        MIG_3G, total_memory=5888 * 1024**2, parent_total_memory=24 * GB
+    )
+
+    assert handlers._mig_instance(mig)["size"] == 0.2395
+
+
+def test_resources_show_the_pinned_instance_even_if_nvml_does_not_list_it(
+    monkeypatch,
+):
+    inventory = GPUInventory(devices=(A100_MIG,), mig_devices=())
+    _install_gpus(monkeypatch, inventory, {0: _gpu({101: 3 * GB}, used=3 * GB)})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "MIG-3g"), 101)])
+
+    body = _call_resources(_mig_config(), supervisor)
+
+    assert body["predictors"]["sdxl"]["allocation"]["mig_instance"] == "MIG-3g"
+
+
+def test_metrics_omit_the_share_of_a_mig_instance_nvml_does_not_list(monkeypatch):
+    inventory = GPUInventory(devices=(A100_MIG,), mig_devices=())
+    _install_gpus(monkeypatch, inventory, {0: _usage({101: 3 * GB})})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "MIG-3g"), 101)])
+    reader = GPUResourcesReader(_mig_config(), supervisor)
+
+    gauges = _scrape(monkeypatch, reader)
+
+    # Neither the request in place of the instance's size, nor a 0.
+    assert not [key for key in gauges if key[0] == "gpu_allocated_fraction"]

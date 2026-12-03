@@ -19,6 +19,7 @@ from cogito.gpu import (
     GPUFaultWatcher,
     GPUInventory,
     GPUUsage,
+    MIGDevice,
     apply_memory_limit,
     cuda_context_faulted,
     describe_memory_cap,
@@ -462,7 +463,7 @@ def test_gpu_inventory_is_empty_when_every_gpu_is_hidden(fake_nvml, monkeypatch)
         ("0,GPU-bbb,2", [0]),
         ("1,1,2", [1]),
         ("1,GPU-bbbb-1111,2", [1]),
-        # MIG instances are not listed.
+        # A MIG entry must be the UUID of a MIG instance NVML lists.
         ("0,MIG-GPU-aaaa-0000/1/0,1", [0]),
         # Only ASCII digits make an index.
         ("0,\u00b2,1", [0]),
@@ -1165,3 +1166,216 @@ def test_gpu_usage_ignores_samples_stamped_past_the_clock(monkeypatch, clock):
     assert second == {7: 60}
     assert nvml.since == [(0, 99_000_000), (0, 100_000_000)]
     assert read_at == {0: 101_000_000}
+
+
+class FakeNvmlNotFound(Exception):
+    value = 6  # NVML_ERROR_NOT_FOUND
+
+
+class FakeMigNvml(FakeNvml):
+    """
+    A fake pynvml whose GPUs listed in mig are in MIG mode, with the MIG instances
+    given by instance index: None for an index without an instance, an exception
+    for one NVML cannot read, else (uuid, profile, memory, gpu slices, compute
+    slices, GPU instance id, compute instance id).
+    """
+
+    NVML_DEVICE_MIG_ENABLE = 1
+    NVML_ERROR_NOT_FOUND = 6
+
+    def __init__(self, devices, mig=None, unsupported=(), count_error=None, **kwargs):
+        super().__init__(devices, **kwargs)
+        self.mig = mig or {}
+        # GPUs without MIG support: nvmlDeviceGetMigMode fails.
+        self.unsupported = unsupported
+        self.mig_count_error = count_error
+
+    def _instance(self, handle):
+        _kind, parent, position = handle
+        return self.mig[parent][position]
+
+    def nvmlDeviceGetMigMode(self, handle):
+        if handle in self.unsupported:
+            raise RuntimeError("Not Supported")
+        return [1 if handle in self.mig else 0, 0]
+
+    def nvmlDeviceGetMaxMigDeviceCount(self, handle):
+        if self.mig_count_error:
+            raise self.mig_count_error
+        return len(self.mig[handle])
+
+    def nvmlDeviceGetMigDeviceHandleByIndex(self, handle, position):
+        instance = self.mig[handle][position]
+        if instance is None:
+            raise FakeNvmlNotFound("Not Found")
+        if isinstance(instance, Exception):
+            raise instance
+        return ("mig", handle, position)
+
+    def nvmlDeviceGetUUID(self, handle):
+        if isinstance(handle, tuple):
+            return self._string(self._instance(handle)[0])
+        return super().nvmlDeviceGetUUID(handle)
+
+    def nvmlDeviceGetName(self, handle):
+        if isinstance(handle, tuple):
+            parent = self.devices[handle[1]][1]
+            return self._string(f"{parent} MIG {self._instance(handle)[1]}")
+        return super().nvmlDeviceGetName(handle)
+
+    def nvmlDeviceGetMemoryInfo(self, handle):
+        if isinstance(handle, tuple):
+            total = self._instance(handle)[2]
+            return types.SimpleNamespace(total=total, used=0, free=total)
+        return super().nvmlDeviceGetMemoryInfo(handle)
+
+    def nvmlDeviceGetAttributes(self, handle):
+        instance = self._instance(handle)
+        return types.SimpleNamespace(
+            gpuInstanceSliceCount=instance[3], computeInstanceSliceCount=instance[4]
+        )
+
+    def nvmlDeviceGetGpuInstanceId(self, handle):
+        return self._instance(handle)[5]
+
+    def nvmlDeviceGetComputeInstanceId(self, handle):
+        return self._instance(handle)[6]
+
+
+A100_40GB = 40 * GB
+MIG_GPUS = [
+    ("GPU-aaaa-0000", "NVIDIA A100-SXM4-40GB", A100_40GB),
+    ("GPU-bbbb-1111", "NVIDIA L4", 24 * GB),
+]
+# GPU 0 in MIG mode: a 3g.20gb, no instance at index 1, a 1g.5gb.
+A100_INSTANCES = {
+    0: [
+        ("MIG-1111", "3g.20gb", 19968 * 1024**2, 3, 3, 2, 0),
+        None,
+        ("MIG-2222", "1g.5gb", 4864 * 1024**2, 1, 1, 9, 0),
+    ]
+}
+
+
+@pytest.fixture
+def mig_nvml(monkeypatch):
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+
+    def install(devices=MIG_GPUS, mig=A100_INSTANCES, **kwargs):
+        nvml = FakeMigNvml(devices, mig=mig, **kwargs)
+        monkeypatch.setitem(sys.modules, "pynvml", nvml)
+        return nvml
+
+    return install
+
+
+def _mig(uuid, profile, memory, gpu_slices, gi, parent=0):
+    return MIGDevice(
+        parent_index=parent,
+        parent_uuid=MIG_GPUS[parent][0],
+        uuid=uuid,
+        name=f"{MIG_GPUS[parent][1]} MIG {profile}",
+        profile=profile,
+        total_memory=memory,
+        parent_total_memory=MIG_GPUS[parent][2],
+        gpu_slices=gpu_slices,
+        compute_slices=gpu_slices,
+        gpu_instance_id=gi,
+        compute_instance_id=0,
+    )
+
+
+MIG_3G = _mig("MIG-1111", "3g.20gb", 19968 * 1024**2, 3, 2)
+MIG_1G = _mig("MIG-2222", "1g.5gb", 4864 * 1024**2, 1, 9)
+
+
+def test_gpu_inventory_lists_mig_instances(mig_nvml):
+    nvml = mig_nvml()
+
+    inventory = gpu_inventory()
+
+    assert inventory == GPUInventory(
+        devices=(
+            GPUDevice(0, "GPU-aaaa-0000", "NVIDIA A100-SXM4-40GB", A100_40GB, True),
+            GPUDevice(1, "GPU-bbbb-1111", "NVIDIA L4", 24 * GB),
+        ),
+        mig_devices=(MIG_3G, MIG_1G),
+    )
+    assert nvml.shutdowns == 1
+
+
+def test_mig_instance_size_is_its_share_of_the_gpu_memory():
+    assert MIG_3G.size == pytest.approx(0.4875)
+    assert MIG_1G.size == pytest.approx(0.11875)
+
+
+def test_mig_profile_is_the_name_itself_without_the_mig_suffix(mig_nvml):
+    assert gpu._mig_profile("NVIDIA H100 80GB HBM3 MIG 1g.10gb") == "1g.10gb"
+    assert gpu._mig_profile("1g.10gb") == "1g.10gb"
+
+
+def test_gpu_inventory_without_mig_support_has_no_instances(mig_nvml):
+    mig_nvml(mig={}, unsupported={0, 1})
+
+    inventory = gpu_inventory()
+
+    assert [device.mig_mode for device in inventory.devices] == [False, False]
+    assert inventory.mig_devices == ()
+
+
+def test_gpu_inventory_leaves_out_a_mig_instance_nvml_cannot_read(mig_nvml, caplog):
+    instances = {0: [A100_INSTANCES[0][0], RuntimeError("Insufficient Permissions")]}
+    mig_nvml(mig=instances)
+
+    with caplog.at_level(logging.WARNING, logger="cogito.gpu"):
+        inventory = gpu_inventory()
+
+    assert inventory.mig_devices == (MIG_3G,)
+    assert "Leaving MIG instance 1 of GPU 0 out of the inventory" in caplog.text
+
+
+def test_gpu_inventory_keeps_the_gpu_when_its_mig_instances_cannot_be_counted(
+    mig_nvml, caplog
+):
+    mig_nvml(count_error=RuntimeError("Unknown Error"))
+
+    with caplog.at_level(logging.WARNING, logger="cogito.gpu"):
+        inventory = gpu_inventory()
+
+    assert _indices(inventory) == [0, 1]
+    assert inventory.mig_devices == ()
+    assert "cannot count them" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "devices, indices, instances",
+    [
+        # A GPU in MIG mode brings its instances.
+        ("0", [0], [MIG_3G, MIG_1G]),
+        ("1", [1], []),
+        # A MIG UUID names that instance alone, listed with its GPU.
+        ("MIG-2222", [0], [MIG_1G]),
+        ("MIG-2222,1", [0, 1], [MIG_1G]),
+        ("MIG-2222,MIG-1111", [0], [MIG_3G, MIG_1G]),
+        # Unknown, partial or repeated MIG UUIDs end the list.
+        ("MIG-9999,1", [], []),
+        ("MIG-22,1", [], []),
+        ("MIG-2222,MIG-2222,1", [0], [MIG_1G]),
+    ],
+)
+def test_gpu_inventory_reads_mig_uuids_in_cuda_visible_devices(
+    mig_nvml, devices, indices, instances
+):
+    mig_nvml()
+
+    inventory = gpu_inventory(devices)
+
+    assert _indices(inventory) == indices
+    assert list(inventory.mig_devices) == instances
+
+
+def test_gpu_uuids_lists_only_whole_gpus(mig_nvml):
+    mig_nvml()
+
+    assert gpu_uuids() == {0: "GPU-aaaa-0000", 1: "GPU-bbbb-1111"}

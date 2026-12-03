@@ -4,6 +4,7 @@ the errors a GPU fault produces, and mps=True stands for a GPU shared through MP
 """
 
 import asyncio
+import logging
 import os
 import textwrap
 import threading
@@ -519,6 +520,34 @@ class FakeMember:
         self.faulted.append(detail)
         self.episodes.append(episode)
         return True
+
+
+def test_an_xid_never_restarts_a_worker_on_a_mig_instance(faults):
+    # MIG workers run without MPS: an Xid of their GPU is not matched to them by
+    # its index; their own CUDA error restarts them.
+    first = FakeMember("first", ["MIG-1g"], mps=False)
+    second = FakeMember("second", ["MIG-3g"], mps=False)
+    shared = FakeMember("shared", ["1"])
+    coordinator = _GPUFaultCoordinator([first, second, shared])
+
+    coordinator.report_device(0, "GPU-aaaa-0000", 79)
+
+    assert (first.faulted, second.faulted) == ([], [])
+    assert not coordinator.busy()
+
+
+def test_a_fault_on_a_mig_instance_restarts_its_worker_alone(faults, caplog):
+    caplog.set_level(logging.ERROR, logger="cogito.core.worker")
+    first = FakeMember("first", ["MIG-1g"], mps=False)
+    second = FakeMember("second", ["MIG-3g"], mps=False)
+    coordinator = _GPUFaultCoordinator([first, second])
+
+    coordinator.report_worker(first, "cuda_error", "illegal memory access")
+
+    assert len(first.faulted) == 1 and second.faulted == []
+    [record] = [r for r in caplog.records if r.getMessage().startswith("Fatal")]
+    assert record.getMessage() == "Fatal GPU fault: restarting the worker"
+    assert record.workers == ["first"]
 
 
 def test_no_worker_restarts_before_every_worker_on_the_gpu_is_down(faults):

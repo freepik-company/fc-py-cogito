@@ -756,6 +756,8 @@ def test_resources_in_worker_mode_lists_every_predictor_and_its_worker(
     for name, predictor in body["predictors"].items():
         assert predictor["allocation"] == {
             "gpus": 0,
+            "isolation": None,
+            "mig_instance": None,
             "devices": None,
             "cuda_visible_devices": None,
             "gpu_memory_limit": None,

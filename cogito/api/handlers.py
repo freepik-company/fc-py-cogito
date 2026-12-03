@@ -16,6 +16,7 @@ from cogito.core.utils import is_ready
 from cogito.gpu import (
     GPUInventory,
     GPUUsage,
+    MIGDevice,
     gpu_inventory,
     gpu_usage,
     host_pid_namespace,
@@ -172,6 +173,12 @@ class GPUResourcesReader:
                 "uuid": device.uuid,
                 "name": device.name,
                 **_device_usage(device.total_memory, usage.get(device.index)),
+                "mig_mode": device.mig_mode,
+                "mig_instances": [
+                    _mig_instance(mig)
+                    for mig in inventory.mig_devices
+                    if mig.parent_index == device.index
+                ],
             }
             for device in inventory.devices
         ]
@@ -192,11 +199,12 @@ class GPUResourcesReader:
             for worker in self._supervisor:
                 spec = worker.spec
                 visible = _visible_devices(spec.cuda_visible_devices)
+                resources = config.cogito.get_predictor_config(spec.name).get_resources
                 predictors[spec.name] = {
                     "allocation": {
-                        "gpus": config.cogito.get_predictor_config(
-                            spec.name
-                        ).get_resources.gpus,
+                        "gpus": resources.gpus,
+                        "isolation": resources.isolation,
+                        "mig_instance": _mig_uuid(visible),
                         "devices": visible,
                         "cuda_visible_devices": spec.cuda_visible_devices,
                         "gpu_memory_limit": spec.gpu_memory_limit,
@@ -304,6 +312,10 @@ def _gpu_metrics(
         # gpus 0 is not placed: it inherits the GPUs of the gateway, no share.
         if allocation is not None and visible is not None and allocation["gpus"]:
             fraction = min(1.0, float(allocation["gpus"]))
+            if allocation.get("mig_instance") is not None:
+                # A whole MIG instance: its share of the GPU, not the request.
+                # The inventory read must list it to resolve its index too.
+                fraction = _mig_of(allocation["mig_instance"], inventory).size
             for index in indices:
                 metrics["gpu_allocated_fraction"].append(
                     (fraction, {"predictor": name, "device": str(index)})
@@ -395,11 +407,41 @@ def _visible_devices(
     ]
 
 
+def _mig_instance(mig: MIGDevice) -> Dict[str, Any]:
+    return {
+        "uuid": mig.uuid,
+        "name": mig.name,
+        "profile": mig.profile,
+        "memory_total": mig.total_memory,
+        "size": mig.schedulable_size,
+        "gpu_slices": mig.gpu_slices,
+        "compute_slices": mig.compute_slices,
+        "gpu_instance_id": mig.gpu_instance_id,
+        "compute_instance_id": mig.compute_instance_id,
+    }
+
+
+def _mig_of(uuid: Optional[str], inventory: GPUInventory) -> Optional[MIGDevice]:
+    for mig in inventory.mig_devices:
+        if mig.uuid == uuid:
+            return mig
+    return None
+
+
+def _mig_uuid(visible) -> Optional[str]:
+    # The MIG instance a worker is pinned to: its only device, a MIG UUID, as
+    # its spec says, whether or not the inventory read lists it.
+    if visible is None or len(visible) != 1 or not isinstance(visible[0], str):
+        return None
+    return visible[0] if visible[0].startswith("MIG-") else None
+
+
 def _device_indices(visible, inventory: GPUInventory) -> Optional[List[int]]:
     """
     The NVML indices of the GPUs a process sees: every GPU of the inventory when
-    it inherits them (visible None), else its entries, an NVML index or a UUID
-    prefix; None when an entry names no single GPU of the inventory.
+    it inherits them (visible None), else its entries, an NVML index, a UUID
+    prefix or the UUID of a MIG instance (its GPU's index); None when an entry
+    names no single GPU of the inventory.
     """
     if visible is None:
         return [device.index for device in inventory.devices]
@@ -407,6 +449,10 @@ def _device_indices(visible, inventory: GPUInventory) -> Optional[List[int]]:
     for entry in visible:
         if isinstance(entry, int):
             matches = [d.index for d in inventory.devices if d.index == entry]
+        elif entry.startswith("MIG-"):
+            matches = [
+                mig.parent_index for mig in inventory.mig_devices if mig.uuid == entry
+            ]
         else:
             matches = [d.index for d in inventory.devices if d.uuid.startswith(entry)]
         if len(matches) != 1:
