@@ -47,6 +47,7 @@ cogito never depends on torch: without it apply_memory_limit() does nothing.
 """
 
 import logging
+import math
 import os
 import re
 import stat
@@ -55,6 +56,7 @@ import threading
 import time
 from dataclasses import dataclass
 from decimal import ROUND_HALF_UP, Decimal
+from fractions import Fraction
 from typing import Callable, Dict, List, Optional, Tuple
 
 # Cap in bytes per visible device, read by apply_memory_limit() in the worker.
@@ -379,6 +381,17 @@ class MIGDevice:
         if self.parent_total_memory <= 0:
             return 0.0
         return self.total_memory / self.parent_total_memory
+
+    @property
+    def schedulable_size(self) -> float:
+        """
+        Its size rounded down to 4 decimals, as /resources and allocation errors
+        show it: a resources.gpus of this value always fits the instance.
+        """
+        if self.parent_total_memory <= 0:
+            return 0.0
+        exact = Fraction(self.total_memory, self.parent_total_memory)
+        return math.floor(exact * 10_000) / 10_000
 
 
 @dataclass(frozen=True)

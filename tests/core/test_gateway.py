@@ -1,6 +1,8 @@
 import asyncio
 import inspect
 import logging
+import os
+import stat
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -231,22 +233,50 @@ def test_a_mig_predictor_that_does_not_fit_raises_an_allocation_error():
         )
 
 
+MIXED_INVENTORY = GPUInventory(
+    devices=(A100, L4), mig_devices=MIG_INVENTORY.mig_devices
+)
+
+
+@pytest.mark.parametrize("inventory", [MIG_INVENTORY, MIXED_INVENTORY])
 @pytest.mark.parametrize("resources", [{"gpu_memory": 0.5}, {"gpu_compute": 50}])
-def test_a_capped_predictor_without_gpus_on_a_mig_host_raises(resources):
-    with pytest.raises(AllocationError, match="every GPU is in MIG mode"):
+def test_a_capped_predictor_without_gpus_cannot_inherit_a_gpu_in_mig_mode(
+    resources, inventory
+):
+    # It would list the GPU in MIG mode as a whole device and cap its whole memory.
+    with pytest.raises(AllocationError, match="a GPU it would inherit is in MIG mode"):
         build_worker_specs(
-            config(("capped", {"resources": resources})), inventory=MIG_INVENTORY
+            config(("capped", {"resources": resources})), inventory=inventory
         )
 
 
-def test_a_capped_predictor_without_gpus_on_a_mixed_host_still_inherits():
-    inventory = GPUInventory(devices=(A100, L4), mig_devices=MIG_INVENTORY.mig_devices)
+def test_an_uncapped_predictor_without_gpus_on_a_mixed_host_still_inherits():
+    [spec] = build_worker_specs(config(("plain", {})), inventory=MIXED_INVENTORY)
 
+    assert spec.cuda_visible_devices is None
+
+
+def test_a_mig_worker_never_connects_to_an_inherited_mps_daemon():
     [spec] = build_worker_specs(
-        config(("capped", {"resources": {"gpu_compute": 50}})), inventory=inventory
+        config(("isolated", {"resources": {"gpus": 0.1, "isolation": "mig"}})),
+        inventory=MIG_INVENTORY,
     )
 
-    assert spec.cuda_visible_devices == "0,1"
+    directory = spec.env["CUDA_MPS_PIPE_DIRECTORY"]
+    assert spec.env["CUDA_MPS_LOG_DIRECTORY"] == directory
+    assert directory != "/tmp/nvidia-mps"
+    # Private and served by no daemon.
+    assert os.path.isdir(directory) and os.listdir(directory) == []
+    assert stat.S_IMODE(os.stat(directory).st_mode) == 0o700
+
+
+def test_a_worker_off_mig_keeps_the_inherited_mps_settings():
+    [spec] = build_worker_specs(
+        config(("shared", {"resources": {"gpus": 0.5}})),
+        inventory=GPUInventory(devices=(L4,)),
+    )
+
+    assert spec.env == {}
 
 
 def test_the_multi_model_example_shares_one_gpu():

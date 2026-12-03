@@ -1,3 +1,4 @@
+import dataclasses
 from collections import defaultdict
 from fractions import Fraction
 
@@ -501,6 +502,36 @@ def test_mig_fails_clearly_when_every_instance_is_taken():
     assert "MIG-1g-a (1g.5gb on GPU 0, 4.8GB, size 0.1187): taken by 'a'" in message
 
 
+def compute_instance(uuid, compute_instance_id, base=MIG_3G):
+    # Another compute instance of base's GPU instance: same memory, same GI.
+    return dataclasses.replace(base, uuid=uuid, compute_instance_id=compute_instance_id)
+
+
+def test_compute_instances_of_one_gpu_instance_are_taken_together():
+    # 3g.20gb split into two compute instances: they share its memory.
+    inventory = mig_inventory(
+        compute_instance("MIG-3g-ci0", 0), compute_instance("MIG-3g-ci1", 1)
+    )
+
+    with pytest.raises(AllocationError) as error:
+        allocate({"a": 0.4, "b": 0.4}, inventory)
+
+    message = str(error.value)
+    assert "Unable to place predictor 'b' on a MIG instance" in message
+    assert "MIG-3g-ci0 (3g.20gb on GPU 0, 19.5GB, size 0.4875): taken by 'a'" in message
+    assert "MIG-3g-ci1 (3g.20gb on GPU 0, 19.5GB, size 0.4875): taken by 'a'" in message
+
+
+def test_a_second_predictor_skips_the_other_compute_instances_of_a_taken_gpu_instance():
+    inventory = mig_inventory(
+        compute_instance("MIG-3g-ci0", 0), compute_instance("MIG-3g-ci1", 1), MIG_4G
+    )
+
+    placements = allocate({"a": 0.4, "b": 0.4}, inventory)
+
+    assert mig_uuids(placements) == {"a": "MIG-3g-ci0", "b": "MIG-4g"}
+
+
 def test_isolation_mig_without_mig_instances_fails_clearly():
     with pytest.raises(AllocationError) as error:
         allocate({"a": 0.5}, inventory(2), isolation={"a": "mig"})
@@ -508,18 +539,19 @@ def test_isolation_mig_without_mig_instances_fails_clearly():
     assert "Available: no MIG instance visible" in str(error.value)
 
 
-def test_a_mig_host_rejects_a_whole_gpu_request():
+@pytest.mark.parametrize("gpus", [1, 2])
+def test_a_mig_host_rejects_a_whole_gpu_request(gpus):
     with pytest.raises(AllocationError) as error:
-        allocate({"a": 2}, mig_inventory(MIG_3G))
+        allocate({"a": gpus}, mig_inventory(MIG_3G))
 
     assert "every GPU is in MIG mode and a predictor runs on one MIG instance" in str(
         error.value
     )
 
 
-@pytest.mark.parametrize("gpus", [0, 2])
+@pytest.mark.parametrize("gpus", [0, 1, 2])
 def test_isolation_mig_needs_a_share_of_one_gpu(gpus):
-    with pytest.raises(ValueError, match="isolation mig"):
+    with pytest.raises(ValueError, match=r"isolation mig.*in \(0, 1\)"):
         allocate({"a": gpus}, mig_inventory(MIG_3G), isolation={"a": "mig"})
 
 

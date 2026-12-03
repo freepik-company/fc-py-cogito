@@ -4,15 +4,16 @@ in one does not affect the others.
 
 Run it on a host with an NVIDIA GPU that supports MIG (A100, A30, H100), CUDA and
 torch installed, from a checkout with cogito installed (pip install -e ".[gpu]"),
-once the operator has created at least two MIG instances, e.g. on an A100-40GB:
+once the operator has created at least two MIG GPU instances on the same GPU,
+e.g. on an A100-40GB:
 
     sudo nvidia-smi -i 0 -mig 1
     sudo nvidia-smi mig -i 0 -cgi 1g.5gb,3g.20gb -C
     python scripts/validate_mig_isolation.py
 
 It places two predictors with resources.isolation: mig through the gateway's own
-build_worker_specs (faulty on the smallest instance, sibling on the next one),
-starts their workers with WorkerSupervisor and checks:
+build_worker_specs (faulty on the smallest instance of a GPU, sibling on the next
+one of the same GPU), starts their workers with WorkerSupervisor and checks:
 
 - inventory: the MIG instances are listed, in the inventory and on /resources,
   with the instance each predictor is pinned to.
@@ -158,14 +159,19 @@ def floor_size(size: float) -> float:
 
 def pick_requests(mig_devices):
     """
-    The gpus of faulty and sibling: the size of the smallest instance for faulty,
-    of the next one for sibling, so each lands on its own instance. None when
-    there are fewer than two.
+    The gpus of faulty and sibling, on the first GPU with two GPU instances: the
+    size of its smallest instance for faulty, of the next one for sibling, so each
+    lands on its own instance of the same GPU. None when no GPU has two.
     """
-    sizes = sorted(floor_size(mig.size) for mig in mig_devices)
-    if len(sizes) < 2:
-        return None
-    return {"faulty": sizes[0], "sibling": sizes[1]}
+    by_gpu = {}
+    for mig in mig_devices:
+        # Compute instances of one GPU instance share its memory: count it once.
+        by_gpu.setdefault(mig.parent_index, {})[mig.gpu_instance_id] = mig
+    for index in sorted(by_gpu):
+        sizes = sorted(floor_size(mig.size) for mig in by_gpu[index].values())
+        if len(sizes) >= 2:
+            return {"faulty": sizes[0], "sibling": sizes[1]}
+    return None
 
 
 def _config(requests):
@@ -268,6 +274,12 @@ def check_isolation(inventory):
             len(set(pinned.values())) == 2
             and all(uuid in instances for uuid in pinned.values())
         ),
+        # Isolation is only shown between instances of the same physical GPU.
+        "both instances on the same GPU, in different GPU instances": (
+            all(uuid in instances for uuid in pinned.values())
+            and len({instances[uuid].parent_uuid for uuid in pinned.values()}) == 1
+            and len({instances[uuid].gpu_instance_id for uuid in pinned.values()}) == 2
+        ),
         "/resources shows each predictor's instance": on_resources == pinned,
         "workers run without CUDA MPS": all(
             spec.mps is False for spec in specs.values()
@@ -355,8 +367,8 @@ def main():
             ],
         },
     }
-    if len(inventory.mig_devices) < 2:
-        report["checks"] = {"at least two MIG instances": False}
+    if pick_requests(inventory.mig_devices) is None:
+        report["checks"] = {"two GPU instances on the same GPU": False}
     else:
         report["isolation"] = check_isolation(inventory)
         report["checks"] = report["isolation"]["checks"]

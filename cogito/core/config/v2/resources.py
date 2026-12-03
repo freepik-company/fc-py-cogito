@@ -18,10 +18,12 @@ class ResourcesConfig(BaseModel):
 
     isolation "mig" places the predictor alone on a whole MIG instance whose share
     of its GPU's memory is at least gpus (see cogito.scheduler): gpus must then be
-    in (0, 1], since a CUDA process runs on a single MIG instance, and
+    in (0, 1), since a CUDA process runs on a single MIG instance, always smaller
+    than its GPU, and
     gpu_compute is not allowed, since the instance has its own streaming
     multiprocessors and CUDA MPS does not serve it. gpu_memory still caps
-    PyTorch's allocator, as a fraction of the instance's memory.
+    PyTorch's allocator, as a fraction of the instance's memory, within the
+    instance's own hard memory limit.
     """
 
     gpus: float = 0
@@ -64,10 +66,11 @@ class ResourcesConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_isolation(self) -> "ResourcesConfig":
         if self.isolation == "mig":
-            if not 0 < self.gpus <= 1:
+            if not 0 < self.gpus < 1:
                 raise ValueError(
-                    f"isolation mig places the predictor on one MIG instance: gpus "
-                    f"must be its share of the GPU, in (0, 1], got {self.gpus}"
+                    f"isolation mig places the predictor on one MIG instance, always "
+                    f"smaller than its GPU: gpus must be its share of the GPU, in "
+                    f"(0, 1), got {self.gpus}"
                 )
             if self.gpu_compute is not None:
                 raise ValueError(

@@ -147,7 +147,7 @@ def test_start_timeout_must_be_a_positive_number_of_seconds(value):
         make_config({**predictor("sdxl"), "start_timeout": value})
 
 
-@pytest.mark.parametrize("gpus", [0.1, 0.5, 1])
+@pytest.mark.parametrize("gpus", [0.1, 0.5, 0.9999])
 def test_isolation_mig(gpus):
     resources = ResourcesConfig(gpus=gpus, gpu_memory=0.5, isolation="mig")
 
@@ -158,7 +158,8 @@ def test_isolation_defaults_to_none():
     assert ResourcesConfig().isolation is None
 
 
-@pytest.mark.parametrize("gpus", [0, 2])
+# 1 too: a MIG instance is always smaller than its GPU, so it would never fit.
+@pytest.mark.parametrize("gpus", [0, 1, 2])
 def test_isolation_mig_needs_a_share_of_one_gpu(gpus):
     with pytest.raises(ValidationError, match=r"gpus must be its share of the GPU"):
         ResourcesConfig(gpus=gpus, isolation="mig")

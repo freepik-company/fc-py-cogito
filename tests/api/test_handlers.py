@@ -1,4 +1,5 @@
 import asyncio
+import dataclasses
 import gc
 import json
 import threading
@@ -889,3 +890,36 @@ def test_metrics_of_a_mig_predictor_show_its_instance_share(monkeypatch):
 
     assert gauges[("gpu_allocated_fraction", "sdxl", "0")] == 0.5
     assert gauges[("gpu_memory_used_bytes", "sdxl", "0")] == 3 * GB
+
+
+def test_resources_show_a_mig_size_rounded_down_to_what_fits():
+    # 5888/24576 = 0.239583…: shown rounded up, it would no longer fit.
+    mig = dataclasses.replace(
+        MIG_3G, total_memory=5888 * 1024**2, parent_total_memory=24 * GB
+    )
+
+    assert handlers._mig_instance(mig)["size"] == 0.2395
+
+
+def test_resources_show_the_pinned_instance_even_if_nvml_does_not_list_it(
+    monkeypatch,
+):
+    inventory = GPUInventory(devices=(A100_MIG,), mig_devices=())
+    _install_gpus(monkeypatch, inventory, {0: _gpu({101: 3 * GB}, used=3 * GB)})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "MIG-3g"), 101)])
+
+    body = _call_resources(_mig_config(), supervisor)
+
+    assert body["predictors"]["sdxl"]["allocation"]["mig_instance"] == "MIG-3g"
+
+
+def test_metrics_omit_the_share_of_a_mig_instance_nvml_does_not_list(monkeypatch):
+    inventory = GPUInventory(devices=(A100_MIG,), mig_devices=())
+    _install_gpus(monkeypatch, inventory, {0: _usage({101: 3 * GB})})
+    supervisor = ResourcesSupervisor([(_spec("sdxl", "MIG-3g"), 101)])
+    reader = GPUResourcesReader(_mig_config(), supervisor)
+
+    gauges = _scrape(monkeypatch, reader)
+
+    # Neither the request in place of the instance's size, nor a 0.
+    assert not [key for key in gauges if key[0] == "gpu_allocated_fraction"]

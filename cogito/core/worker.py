@@ -171,7 +171,8 @@ def _unenforced_limits(spec: WorkerSpec) -> Optional[str]:
     """
     What CUDA MPS does not enforce of the GPU limits of spec, or None.
 
-    None when the worker has no limits, hides every GPU or is served by MPS.
+    None when the worker has no limits, hides every GPU, runs on MIG instances or
+    is served by MPS.
     Without MPS the compute share is not enforced at all, and the memory cap only
     binds PyTorch's caching allocator.
     """
@@ -185,6 +186,14 @@ def _unenforced_limits(spec: WorkerSpec) -> Optional[str]:
     if devices is None:
         devices = _inherited_env("CUDA_VISIBLE_DEVICES")
     if devices is not None and not devices.strip():
+        return None
+    if devices is not None and all(
+        entry.strip().startswith("MIG-")
+        for entry in devices.split(",")
+        if entry.strip()
+    ):
+        # A MIG instance: its memory is a hard limit and its compute its own, with
+        # or without MPS. gpu_memory only adds PyTorch's cap within it.
         return None
     if _serves_mps(spec, env):
         return None
@@ -1460,7 +1469,11 @@ class _GPUFaultCoordinator:
                 self._merge(episode, overlapping)
         _logger.error(
             (
-                "Fatal GPU fault: restarting every worker on the GPU"
+                (
+                    "Fatal GPU fault: restarting every worker on the GPU"
+                    if origin is None or origin.mps
+                    else "Fatal GPU fault: restarting the worker"
+                )
                 if fresh
                 else "Fatal GPU fault on a GPU no worker shares through MPS"
             ),

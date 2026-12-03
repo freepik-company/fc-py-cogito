@@ -35,8 +35,9 @@ whole-device request, since CUDA cannot run on it as a whole device.
 Each MIG request takes a whole MIG instance, never shared: the smallest free one
 whose size (its share of the GPU's memory, MIGDevice.size) is at least the
 request, ties to the one with fewer GPU slices, then the lowest GPU index and
-instance ids. A request needs 0 < gpus <= 1: a CUDA process runs on one MIG
-instance. MIG requests are placed before the others, from largest to smallest,
+instance ids. Compute instances of the same GPU instance share its memory, so
+taking one takes them all. A request needs 0 < gpus < 1: a CUDA process runs on
+one MIG instance, always smaller than its GPU. MIG requests are placed before the others, from largest to smallest,
 ties in declaration order.
 
 When a request does not fit, allocate() raises AllocationError with a report of
@@ -155,14 +156,20 @@ def _mig_size(mig: MIGDevice) -> Fraction:
 
 def _shown_size(mig: MIGDevice) -> str:
     # Rounded down to 4 decimals, so a request of the size shown always fits.
-    return f"{math.floor(_mig_size(mig) * 10_000) / 10_000:.4f}"
+    return f"{mig.schedulable_size:.4f}"
+
+
+def _gpu_instance(mig: MIGDevice) -> Tuple[str, int]:
+    # Compute instances of one GPU instance share its memory: they are taken
+    # together, so an isolated predictor never shares memory with another.
+    return mig.parent_uuid, mig.gpu_instance_id
 
 
 def _mig_report(
     reason: str,
     requests: Dict[str, Fraction],
     instances: List[MIGDevice],
-    taken: Dict[str, str],
+    taken: Dict[Tuple[str, int], str],
 ) -> str:
     requested = ", ".join(
         f"{name}={_amount(amount)}" for name, amount in requests.items()
@@ -171,7 +178,11 @@ def _mig_report(
         available = f"{len(instances)} MIG instance(s): " + "; ".join(
             f"{mig.uuid} ({mig.profile} on GPU {mig.parent_index}, "
             f"{mig.total_memory / _GB:.1f}GB, size {_shown_size(mig)}): "
-            + (f"taken by {taken[mig.uuid]!r}" if mig.uuid in taken else "free")
+            + (
+                f"taken by {taken[_gpu_instance(mig)]!r}"
+                if _gpu_instance(mig) in taken
+                else "free"
+            )
             for mig in instances
         )
     else:
@@ -186,14 +197,14 @@ def _place_on_mig(
     wanted: Dict[str, Fraction], instances: List[MIGDevice]
 ) -> Dict[str, MIGDevice]:
     order = sorted(wanted, key=lambda name: -wanted[name])
-    taken: Dict[str, str] = {}
+    taken: Dict[Tuple[str, int], str] = {}
     placed: Dict[str, MIGDevice] = {}
     for name in order:
         amount = wanted[name]
         fitting = [
             mig
             for mig in instances
-            if mig.uuid not in taken and _mig_size(mig) >= amount
+            if _gpu_instance(mig) not in taken and _mig_size(mig) >= amount
         ]
         if not fitting:
             raise AllocationError(
@@ -217,7 +228,7 @@ def _place_on_mig(
                 mig.compute_instance_id,
             ),
         )
-        taken[mig.uuid] = name
+        taken[_gpu_instance(mig)] = name
         placed[name] = mig
     return placed
 
@@ -251,10 +262,10 @@ def allocate(
             )
     amounts = {name: _request(name, gpus) for name, gpus in requests.items()}
     for name, amount in amounts.items():
-        if isolation.get(name) == MIG and not 0 < amount <= 1:
+        if isolation.get(name) == MIG and not 0 < amount < 1:
             raise ValueError(
                 f"Predictor {name!r} has isolation mig: gpus must be its share of "
-                f"one MIG instance's GPU, in (0, 1], got {requests[name]}"
+                f"one MIG instance's GPU, in (0, 1), got {requests[name]}"
             )
     wanted = {name: amount for name, amount in amounts.items() if amount > 0}
 
@@ -269,13 +280,13 @@ def allocate(
         if isolation.get(name) == MIG or mig_host
     }
     for name, amount in on_mig.items():
-        if amount > 1:
+        if amount >= 1:
             raise AllocationError(
                 _mig_report(
                     f"Unable to place predictor {name!r}: it requests "
                     f"{_amount(amount)} GPUs, but every GPU is in MIG mode and a "
-                    f"predictor runs on one MIG instance: request a share of a GPU, "
-                    f"in (0, 1].",
+                    f"predictor runs on one MIG instance, always smaller than its "
+                    f"GPU: request a share of a GPU, in (0, 1).",
                     on_mig,
                     instances,
                     {},

@@ -2111,6 +2111,26 @@ def test_no_degraded_mode_warning_when_limits_are_enforced_or_unneeded(
     assert not degraded_mode_warnings(caplog)
 
 
+def test_no_degraded_mode_warning_for_a_mig_worker(caplog):
+    # The MIG instance is a hard memory limit of its own, with or without MPS.
+    caplog.set_level(logging.WARNING, logger="cogito.core.worker")
+    supervisor = WorkerSupervisor(
+        [
+            WorkerSpec(
+                name="isolated",
+                class_path="m:P",
+                cuda_visible_devices="MIG-9c7cea93-db8c-5aeb-a29a-4aaa1696d321",
+                gpu_memory_limit=1024**3,
+                mps=False,
+            )
+        ]
+    )
+
+    supervisor._warn_unenforced_limits()
+
+    assert not degraded_mode_warnings(caplog)
+
+
 def test_degraded_mode_warning_is_not_repeated_on_restart(
     supervision_path, caplog, monkeypatch
 ):

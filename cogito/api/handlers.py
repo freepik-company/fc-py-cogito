@@ -204,7 +204,7 @@ class GPUResourcesReader:
                     "allocation": {
                         "gpus": resources.gpus,
                         "isolation": resources.isolation,
-                        "mig_instance": _mig_uuid(visible, inventory),
+                        "mig_instance": _mig_uuid(visible),
                         "devices": visible,
                         "cuda_visible_devices": spec.cuda_visible_devices,
                         "gpu_memory_limit": spec.gpu_memory_limit,
@@ -312,10 +312,10 @@ def _gpu_metrics(
         # gpus 0 is not placed: it inherits the GPUs of the gateway, no share.
         if allocation is not None and visible is not None and allocation["gpus"]:
             fraction = min(1.0, float(allocation["gpus"]))
-            mig = _mig_of(allocation.get("mig_instance"), inventory)
-            if mig is not None:
+            if allocation.get("mig_instance") is not None:
                 # A whole MIG instance: its share of the GPU, not the request.
-                fraction = mig.size
+                # The inventory read must list it to resolve its index too.
+                fraction = _mig_of(allocation["mig_instance"], inventory).size
             for index in indices:
                 metrics["gpu_allocated_fraction"].append(
                     (fraction, {"predictor": name, "device": str(index)})
@@ -413,7 +413,7 @@ def _mig_instance(mig: MIGDevice) -> Dict[str, Any]:
         "name": mig.name,
         "profile": mig.profile,
         "memory_total": mig.total_memory,
-        "size": mig.size,
+        "size": mig.schedulable_size,
         "gpu_slices": mig.gpu_slices,
         "compute_slices": mig.compute_slices,
         "gpu_instance_id": mig.gpu_instance_id,
@@ -428,12 +428,12 @@ def _mig_of(uuid: Optional[str], inventory: GPUInventory) -> Optional[MIGDevice]
     return None
 
 
-def _mig_uuid(visible, inventory: GPUInventory) -> Optional[str]:
-    # The MIG instance a worker is pinned to: its only device, a MIG UUID.
+def _mig_uuid(visible) -> Optional[str]:
+    # The MIG instance a worker is pinned to: its only device, a MIG UUID, as
+    # its spec says, whether or not the inventory read lists it.
     if visible is None or len(visible) != 1 or not isinstance(visible[0], str):
         return None
-    mig = _mig_of(visible[0], inventory)
-    return mig.uuid if mig is not None else None
+    return visible[0] if visible[0].startswith("MIG-") else None
 
 
 def _device_indices(visible, inventory: GPUInventory) -> Optional[List[int]]:
