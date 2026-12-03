@@ -88,12 +88,16 @@ CONFIG = textwrap.dedent(
         - name: plain
           class: {plain}:Predictor
           route: {{name: Plain, description: Plain, path: /v1/plain}}
-          threads: 4
+          threads: 8
         - name: batched
           class: {batched}:Predictor
           route: {{name: Batched, description: Batched, path: /v1/batched}}
           threads: 1
-          batching: {{enabled: true, max_batch_size: 4, max_wait_ms: 200}}
+          batching:
+            enabled: true
+            max_batch_size: 4
+            max_wait_ms: 200
+            max_queue_size: 8
     """
 )
 
@@ -139,32 +143,30 @@ async def request(app, method, path, payload=None):
     )
 
 
-def capacities(application):
+def loads(application):
     """
-    Requests each route takes at once before answering 429, from the config.
+    Requests sent at once to each route per wave, from the config, well under
+    what each route admits so no request is answered 429 (the 429 boundary
+    has its own test in test_app.py).
 
-    The plain route takes its threads. The batched one takes a running batch
-    plus its queue: max_queue_size when the config sets it, else the larger of
-    its threads and max_batch_size.
+    The plain route gets half its threads. The batched one gets two full
+    batches, a running one and one waiting within its max_queue_size.
     """
     predictors = {p.name: p for p in application.config.cogito.get_predictors}
-    plain = predictor_threads(application.config, predictors["plain"])
+    plain = predictor_threads(application.config, predictors["plain"]) // 2
     batching = predictor_batching(predictors["batched"])
-    queue = (
-        batching.max_queue_size
-        if batching.max_queue_size is not None
-        else max(
-            predictor_threads(application.config, predictors["batched"]),
-            batching.max_batch_size,
-        )
-    )
-    return plain, batching.max_batch_size + queue, batching.max_batch_size
+    batched = 2 * batching.max_batch_size
+    assert plain >= 1 and batched <= batching.max_queue_size
+    return plain, batched, batching.max_batch_size
 
 
 @pytest.fixture
 def application(tmp_path, monkeypatch):
     (tmp_path / f"{PLAIN_MODULE}.py").write_text(PLAIN_PREDICTOR)
     (tmp_path / f"{BATCHED_MODULE}.py").write_text(BATCHED_PREDICTOR)
+    # Workers are always started with multiprocessing's spawn
+    # (worker._MP_CONTEXT), which hands the parent's sys.path to the child:
+    # that is how they import these modules.
     monkeypatch.syspath_prepend(str(tmp_path))
     config_path = tmp_path / "cogito.yaml"
     config_path.write_text(
@@ -177,15 +179,15 @@ def application(tmp_path, monkeypatch):
 
 def test_two_worker_predictors_one_batched_under_concurrent_load(application):
     app = application.app
-    plain_capacity, capacity, max_batch_size = capacities(application)
+    plain_load, batched_load, max_batch_size = loads(application)
 
     async def wave(start):
-        # Fill both routes at once, interleaved, so the batched worker forms
+        # Load both routes at once, interleaved, so the batched worker forms
         # its batches while the plain worker serves the same burst.
-        batched_values = range(start, start + capacity)
-        plain_values = range(start, start + plain_capacity)
+        batched_values = range(start, start + batched_load)
+        plain_values = range(start, start + plain_load)
         batched, plain = [], []
-        for n in range(max(capacity, plain_capacity)):
+        for n in range(max(batched_load, plain_load)):
             for values, path, tasks in (
                 (batched_values, "/v1/batched", batched),
                 (plain_values, "/v1/plain", plain),
@@ -235,11 +237,13 @@ def test_two_worker_predictors_one_batched_under_concurrent_load(application):
     assert all(len(sizes) == 1 for sizes in calls.values())
     sizes = [size for [size] in calls.values()]
     assert max(sizes) <= max_batch_size
-    assert sum(sizes) == WAVES * capacity
+    assert sum(sizes) == WAVES * batched_load
     # Concurrent requests were batched together, not one call per request.
-    assert len(calls) < WAVES * capacity
+    assert len(calls) < WAVES * batched_load
     # One worker process per predictor, neither of them the gateway.
     assert len(batched_pids) == 1 and len(plain_pids) == 1
     assert batched_pids.isdisjoint(plain_pids)
     assert os.getpid() not in batched_pids | plain_pids
-    assert not multiprocessing.active_children()
+    # Both workers are gone after shutdown; children of other tests may live.
+    alive = {child.pid for child in multiprocessing.active_children()}
+    assert alive.isdisjoint(batched_pids | plain_pids)
