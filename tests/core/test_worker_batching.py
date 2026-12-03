@@ -824,3 +824,66 @@ def test_a_fatal_gpu_fault_sends_every_response_before_a_single_exit(monkeypatch
         ("reply", "r2", "result"),
         "exit",
     ]
+
+
+@pytest.fixture
+def recorded_batches(monkeypatch):
+    """The batches the gateway records, as (predictor, queue_waits) pairs."""
+    import cogito.core.metrics as metrics_module
+
+    recorded = []
+    monkeypatch.setattr(
+        metrics_module,
+        "record_batch",
+        lambda predictor, waits: recorded.append((predictor, list(waits))),
+    )
+    return recorded
+
+
+def test_the_worker_reports_each_batch_to_the_gateway(
+    batch_predictors_path, workers, recorded_batches
+):
+    worker = start(
+        workers, "cogito_batching_predictor", max_batch_size=3, max_wait_ms=60000
+    )
+
+    results = predict_all(worker, [{"value": v} for v in (1, 2, 3)])
+
+    assert [result["batch"] for result in results] == [3, 3, 3]
+    wait_until(lambda: recorded_batches)
+    [(predictor, waits)] = recorded_batches
+    assert predictor == "batched"
+    assert len(waits) == 3 and all(0 <= wait < 30 for wait in waits)
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        {"type": "batch_metrics"},
+        {"type": "batch_metrics", "queue_waits": "soon"},
+        {"type": "batch_metrics", "queue_waits": [0.1, "x"]},
+        {"type": "batch_metrics", "queue_waits": [True]},
+    ],
+)
+def test_a_malformed_batch_report_is_dropped_and_the_worker_keeps_serving(
+    batch_predictors_path, workers, recorded_batches, malformed
+):
+    worker = start(
+        workers, "cogito_batching_predictor", max_batch_size=1, max_wait_ms=0
+    )
+    injected = [json.dumps(malformed)]
+    recv = worker.conn.recv
+
+    def injecting_recv():
+        return injected.pop() if injected else recv()
+
+    # The reader is blocked in the real recv(): the report comes right after the
+    # first response.
+    worker.conn.recv = injecting_recv
+
+    for value in (1, 2):
+        [result] = predict_all(worker, [{"value": value}])
+        assert result["value"] == value
+    assert not injected
+    wait_until(lambda: len(recorded_batches) == 2)
+    assert [predictor for predictor, _ in recorded_batches] == ["batched", "batched"]

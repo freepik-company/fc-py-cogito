@@ -25,6 +25,7 @@ from cogito.api.responses import (
     BadRequestResponse,
 )
 from cogito.core.batcher import Batcher
+from cogito.core.metrics import record_batch
 from cogito.core.config import ConfigFile
 from cogito.core.config.v2.base import CogitoConfig as CogitoConfigV2
 from cogito.core.config.v2.route import RouteConfig
@@ -250,6 +251,10 @@ class Application:
                         self.config.cogito.get_server_threads,
                         batching.max_batch_size,
                     )
+                ),
+                # Labelled as the route's inference duration histogram is.
+                on_batch=functools.partial(
+                    record_batch, predictor_string.split(":")[1]
                 ),
             )
 

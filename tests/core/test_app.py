@@ -999,6 +999,52 @@ def test_in_process_route_predicts_through_the_batcher_when_enabled(
     assert application._batcher._closed
 
 
+def _scrape_batch_counts(application, predictor):
+    """
+    The observation counts of the batching histograms of a real /metrics scrape
+    for predictor: (batches, requests). The registry is process-wide, so tests
+    compare them before and after.
+    """
+    [route] = [r for r in application.app.routes if r.path == "/metrics"]
+    response = asyncio.run(route.endpoint(None))
+    assert response.status_code == 200
+    counts = {
+        sample.name: sample.value
+        for family in text_string_to_metric_families(response.body.decode())
+        for sample in family.samples
+        if sample.labels.get("predictor") == predictor
+        and sample.name in ("batch_size_count", "batch_queue_wait_milliseconds_count")
+    }
+    return (
+        counts.get("batch_size_count", 0),
+        counts.get("batch_queue_wait_milliseconds_count", 0),
+    )
+
+
+def test_in_process_batches_show_on_metrics(tmp_path, batch_predictor, no_workers):
+    config_path = write_v2_config(
+        tmp_path,
+        "batching: {enabled: true, max_batch_size: 3, max_wait_ms: 60000}",
+        module="cogito_app_batch_predictor",
+    )
+    application = Application(config_path)
+    # Labelled as the route's inference duration histogram, with the class name.
+    before = _scrape_batch_counts(application, "Predictor")
+
+    async def main():
+        async with application.app.router.lifespan_context(application.app):
+            return await asyncio.gather(
+                *(post(application.app, "/v1/echo", {"value": v}) for v in (1, 2, 3))
+            )
+
+    responses = asyncio.run(main())
+
+    assert [status for status, _ in responses] == [200, 200, 200]
+    after = _scrape_batch_counts(application, "Predictor")
+    # One batch of three requests.
+    assert (after[0] - before[0], after[1] - before[1]) == (1, 3)
+
+
 @pytest.mark.parametrize(
     "batching", ["", "batching: {enabled: false, max_batch_size: 3, max_wait_ms: 10}"]
 )
@@ -1076,6 +1122,45 @@ def test_batching_in_worker_mode_batches_in_the_worker(
         (200, 9),
     ]
     assert application.map_model_to_instance == {}
+    assert_no_worker_left()
+
+
+def test_worker_batches_show_on_the_gateway_metrics(
+    tmp_path, batch_predictor, monkeypatch
+):
+    monkeypatch.setattr(gateway, "gpu_inventory", lambda: _one_gpu(0))
+    config_path = write_v2_config(
+        tmp_path,
+        "resources: {gpus: 1}\n"
+        "batching: {enabled: true, max_batch_size: 3, max_wait_ms: 60000}",
+        module="cogito_app_batch_predictor",
+    )
+    application = Application(config_path)
+    app = application.app
+    before = _scrape_batch_counts(application, "echo")
+
+    async def scenario():
+        async with app.router.lifespan_context(app):
+            responses = await asyncio.gather(
+                *(post(app, "/v1/echo", {"value": value}) for value in (1, 2, 3))
+            )
+            # The worker reports the batch on its own message, which may come
+            # after the responses.
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                after = await asyncio.to_thread(
+                    _scrape_batch_counts, application, "echo"
+                )
+                if after != before:
+                    break
+                await asyncio.sleep(0.01)
+            return responses, after
+
+    responses, after = asyncio.run(scenario())
+
+    assert [status for status, _ in responses] == [200, 200, 200]
+    # Labelled with the predictor's name, as its inference duration histogram.
+    assert (after[0] - before[0], after[1] - before[1]) == (1, 3)
     assert_no_worker_left()
 
 
