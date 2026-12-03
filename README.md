@@ -1626,7 +1626,7 @@ python scripts/validate_mps_fault_recovery.py
 echo quit | nvidia-cuda-mps-control            # stop it
 ```
 
-It places two predictors on the first GPU (`gpus: 0.5`, `gpu_memory: 0.4`, `gpu_compute: 50`) through the gateway's own `build_worker_specs` and prints a JSON report. It checks that both workers are served by MPS with their memory cap and compute share, that a real illegal memory access in `faulty`, made while `sibling` runs a long request on the GPU, fails `faulty`'s request with a `GPUFaultError` and `sibling`'s request with an error instead of a hang, that both workers are restarted on new processes while the supervisor reports not ready, that the fault is counted once, and that both predictors serve again. It exits with 1 if a check fails.
+It places two predictors on the first GPU it may use (`gpus: 0.5`, `gpu_memory: 0.4`, `gpu_compute: 50`) through the gateway's own `build_worker_specs` and prints a JSON report. It keeps `CUDA_VISIBLE_DEVICES`, so set it to choose the GPU the fault is injected on: every MPS client on that GPU is affected. It checks that both workers are clients of the same live MPS server with their memory cap and compute share, that a real illegal memory access in `faulty`, made once `sibling` has started a long request on the GPU, fails `faulty`'s request with a `GPUFaultError` and `sibling`'s request with an error instead of a hang, that both workers are restarted on new processes while the supervisor reports not ready, that the fault is counted once, and that both predictors serve again. It exits with 1 if a check fails.
 
 #### Benchmarking Predictors Sharing a GPU
 

@@ -10,15 +10,17 @@ control daemon running:
     python scripts/validate_mps_fault_recovery.py
     echo quit | nvidia-cuda-mps-control
 
-It places two predictors sharing the first GPU (gpus 0.5, gpu_memory 0.4,
-gpu_compute 50) through the gateway's own build_worker_specs, starts their
-workers with WorkerSupervisor and checks:
+It places two predictors sharing the first GPU it may use (gpus 0.5, gpu_memory
+0.4, gpu_compute 50) through the gateway's own build_worker_specs, starts their
+workers with WorkerSupervisor and checks the points below. CUDA_VISIBLE_DEVICES
+is kept: set it to choose the GPU the fault is injected on, since every MPS
+client on that GPU is affected.
 
-- MPS: both workers are served by CUDA MPS, on the same GPU, with their memory
-  cap and compute share set.
-- fault: while sibling runs a long request on the GPU, faulty launches a kernel
-  that writes to address 0, a real illegal memory access (cudaErrorIllegalAddress,
-  a fatal CUDA error). Its request fails with a GPUFaultError, and sibling's
+- MPS: both workers are clients of the same live MPS server, on the same GPU,
+  with their memory cap and compute share set.
+- fault: once sibling's long request has started on the GPU, faulty launches a
+  kernel that writes to address 0, a real illegal memory access
+  (cudaErrorIllegalAddress, a fatal CUDA error). Its request fails with a GPUFaultError, and sibling's
   request in flight fails too instead of hanging.
 - recovery: both workers are restarted (new processes), the supervisor reports
   not ready meanwhile and ready again afterwards, the fault is counted once on
@@ -33,7 +35,9 @@ import argparse
 import asyncio
 import json
 import os
+import subprocess
 import sys
+import tempfile
 import threading
 import time
 from types import SimpleNamespace
@@ -48,6 +52,9 @@ BUSY_SECONDS = 30
 FAULT_AFTER = 5
 # How long both workers have to come back after the fault.
 RESTART_TIMEOUT = 180
+# A file sibling's worker writes once its busy request is running on the GPU.
+BUSY_MARKER_ENV = "VALIDATE_MPS_BUSY_MARKER"
+BUSY_START_TIMEOUT = 60
 
 
 class Probe(mig.Probe):
@@ -63,6 +70,9 @@ class Probe(mig.Probe):
             a @ a
             torch.cuda.synchronize()
             iterations += 1
+            if iterations == 1:
+                with open(os.environ[BUSY_MARKER_ENV], "w") as marker:
+                    marker.write(str(os.getpid()))
         return {"pid": os.getpid(), "iterations": iterations}
 
 
@@ -103,6 +113,37 @@ class _Readiness(threading.Thread):
             time.sleep(0.05)
 
 
+def _mps_control(command):
+    return subprocess.run(
+        ["nvidia-cuda-mps-control"],
+        input=f"{command}\n",
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    ).stdout.split()
+
+
+def _mps_clients():
+    """The client PIDs of every live MPS server, by server PID."""
+    try:
+        return {
+            int(server): [int(pid) for pid in _mps_control(f"get_client_list {server}")]
+            for server in _mps_control("get_server_list")
+        }
+    except (OSError, subprocess.SubprocessError, ValueError) as error:
+        return {"error": f"{type(error).__name__}: {error}"}
+
+
+def _wait_for_file(path, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if os.path.exists(path):
+            return True
+        time.sleep(0.1)
+    return False
+
+
 def _wait_recovered(supervisor, old_pids):
     """Whether every worker runs on a new process and the supervisor is ready."""
     deadline = time.monotonic() + RESTART_TIMEOUT
@@ -134,14 +175,17 @@ def check_recovery(inventory):
     config = _config()
     specs = {spec.name: spec for spec in build_worker_specs(config, inventory)}
     supervisor = WorkerSupervisor(list(specs.values()))
-    supervisor.start()
     readiness = _Readiness(supervisor)
     try:
+        supervisor.start()
         faulty, sibling = supervisor["faulty"], supervisor["sibling"]
         served_by_mps = {name: supervisor[name].mps for name in specs}
         env = {name: mig._predict(supervisor[name], "env") for name in specs}
         old_pids = {name: supervisor[name].pid for name in specs}
         before = {name: mig._predict(supervisor[name], "check") for name in specs}
+        # Both workers have a CUDA context by now: they must be clients of the
+        # same live MPS server, not just see its control pipe.
+        mps_clients = _mps_clients()
 
         readiness.start()
         busy = {}
@@ -152,9 +196,13 @@ def check_recovery(inventory):
             daemon=True,
         )
         busy_thread.start()
+        # Only fault once sibling's request is known to run on the GPU.
+        busy_started = _wait_for_file(os.environ[BUSY_MARKER_ENV], BUSY_START_TIMEOUT)
         time.sleep(FAULT_AFTER)
         fault_at = time.monotonic()
         fault = mig._predict(faulty, "fault")
+        # Read at once as well: a sample every 50 ms could miss a short window.
+        ready_after_fault = supervisor.is_ready()
         busy_thread.join(BUSY_SECONDS + 60)
         busy_result = busy.get("result", {"error": "hung", "message": ""})
         # Before the end of the request it would have run without the fault.
@@ -173,12 +221,20 @@ def check_recovery(inventory):
         }
     finally:
         readiness.done.set()
+        if readiness.ident is not None:
+            # Its last sample must be in before the changes are read.
+            readiness.join()
         supervisor.stop()
         worker_module._count_gpu_fault = count_gpu_fault
 
     device = specs["faulty"].cuda_visible_devices
     checks = {
         "both workers served by CUDA MPS": all(served_by_mps.values()),
+        "both workers are clients of the same live MPS server": any(
+            isinstance(clients, list)
+            and all(old_pids[name] in clients for name in specs)
+            for clients in mps_clients.values()
+        ),
         "both workers on the same GPU": (
             device is not None and specs["sibling"].cuda_visible_devices == device
         ),
@@ -193,10 +249,12 @@ def check_recovery(inventory):
             fault.get("error") == "GPUFaultError"
         ),
         "sibling's request in flight fails instead of hanging": (
-            "error" in busy_result
-            and busy_result["error"] != "hung"
+            busy_started
+            # The fault's error, or the one of a worker already restarting for it.
+            and busy_result.get("error") in ("GPUFaultError", "WorkerUnavailableError")
             and busy_seconds is not None
-            and busy_seconds < BUSY_SECONDS - FAULT_AFTER
+            # It ended after the fault, and well before it would have without it.
+            and 0 < busy_seconds < BUSY_SECONDS - FAULT_AFTER
         ),
         "both workers restarted on new processes": recovered
         and all(
@@ -206,7 +264,7 @@ def check_recovery(inventory):
         ),
         "not ready during the restart, ready afterwards": (
             readiness.changes[:1] == [True]
-            and False in readiness.changes
+            and (False in readiness.changes or ready_after_fault is False)
             and readiness.changes[-1] is True
         ),
         "the fault is counted once, on the GPU": [c["devices"] for c in counted]
@@ -219,15 +277,18 @@ def check_recovery(inventory):
         "requests": {name: dict(SHARE) for name in specs},
         "pinned": {name: spec.cuda_visible_devices for name, spec in specs.items()},
         "env": env,
+        "mps_clients": mps_clients,
         "results": {
             "before": before,
             "fault": fault,
+            "sibling_in_flight_started": busy_started,
             "sibling_in_flight": busy_result,
             "sibling_in_flight_seconds_after_fault": busy_seconds,
             "after": after,
         },
         "workers": state,
         "readiness_changes": readiness.changes,
+        "ready_right_after_fault": ready_after_fault,
         "gpu_faults_counted": counted,
         "checks": checks,
     }
@@ -239,9 +300,11 @@ def main():
 
     from cogito.gpu import gpu_inventory, mps_running
 
-    # The gateway's view of the host: every GPU, numbered as nvidia-smi does.
+    # GPUs numbered as nvidia-smi does. CUDA_VISIBLE_DEVICES is kept: the fault
+    # is only injected on a GPU the operator left visible.
     os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-    os.environ.pop("CUDA_VISIBLE_DEVICES", None)
+    # Inherited by the workers, which are spawned from this process.
+    os.environ[BUSY_MARKER_ENV] = os.path.join(tempfile.mkdtemp(), "busy")
     inventory = gpu_inventory()
     report = {
         "host": mig._host(),
