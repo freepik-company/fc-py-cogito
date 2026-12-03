@@ -44,6 +44,13 @@ class NoThreadsAvailableError(Exception):
         super().__init__(f"No threads available for {class_name}")
 
 
+class BatcherQueueFullError(NoThreadsAvailableError):
+    """The batch queue of a predictor is full; answered with 429 as well."""
+
+    def __init__(self, name: str):
+        Exception.__init__(self, f"The batch queue of {name} is full")
+
+
 class BadRequestError(Exception):
     def __init__(self, message: str):
         super().__init__(message)

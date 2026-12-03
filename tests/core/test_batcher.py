@@ -6,6 +6,7 @@ import pytest
 
 from cogito import BasePredictor
 from cogito.core.batcher import BatchError, Batcher
+from cogito.core.exceptions import BatcherQueueFullError, NoThreadsAvailableError
 
 # Generous bound for waits that should finish at once: it only fails a hang.
 TIMEOUT = 5
@@ -517,8 +518,141 @@ def test_rejects_a_submit_from_another_loop_while_its_loop_runs():
     [
         {"max_batch_size": 0, "max_wait_ms": 10},
         {"max_batch_size": 1, "max_wait_ms": -1},
+        {"max_batch_size": 1, "max_wait_ms": 10, "max_queue_size": 0},
     ],
 )
 def test_rejects_invalid_limits(kwargs):
     with pytest.raises(ValueError):
         Batcher(lambda inputs: inputs, **kwargs)
+
+
+class BlockedPredictor:
+    """predict_batch waits for release; started is set once a batch runs."""
+
+    def __init__(self):
+        self.started = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def predict_batch(self, inputs: List[int]) -> List[int]:
+        self.started.set()
+        await self.release.wait()
+        return [x * 2 for x in inputs]
+
+
+async def _until(condition):
+    async def poll():
+        while not condition():
+            await asyncio.sleep(0)
+
+    await asyncio.wait_for(poll(), TIMEOUT)
+
+
+def test_a_full_queue_rejects_submissions_at_once_instead_of_queueing_them():
+    # Load test: one running batch of 2, a queue of 3, and 4 more submissions
+    # while the batch is still blocked.
+    async def main():
+        predictor = BlockedPredictor()
+        async with Batcher(
+            predictor.predict_batch,
+            max_batch_size=2,
+            max_wait_ms=0,
+            max_queue_size=3,
+        ) as batcher:
+            running = [asyncio.create_task(batcher.submit(n)) for n in range(2)]
+            await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+            queued = [asyncio.create_task(batcher.submit(n)) for n in range(2, 5)]
+            await _until(lambda: batcher._in_flight == 5)
+            overflow = [asyncio.create_task(batcher.submit(n)) for n in range(5, 9)]
+            await asyncio.wait(overflow, timeout=TIMEOUT)
+
+            # Rejected without waiting for the blocked batch.
+            for task in overflow:
+                with pytest.raises(BatcherQueueFullError) as raised:
+                    task.result()
+                # Still a NoThreadsAvailableError, so the server answers 429.
+                assert isinstance(raised.value, NoThreadsAvailableError)
+                assert "BlockedPredictor.predict_batch" in str(raised.value)
+            assert not any(task.done() for task in running + queued)
+
+            predictor.release.set()
+            served = await asyncio.wait_for(asyncio.gather(*running, *queued), TIMEOUT)
+            # Once the queue drains, submissions are accepted again.
+            again = await asyncio.wait_for(batcher.submit(9), TIMEOUT)
+            return served, again
+
+    served, again = asyncio.run(main())
+
+    assert served == [0, 2, 4, 6, 8]
+    assert again == 18
+
+
+def test_a_burst_on_an_idle_batcher_fills_the_batch_before_the_queue():
+    # A queue smaller than the batch: the burst lands in one tick, before the
+    # consumer takes anything off the queue, and still only the submissions
+    # beyond max_batch_size + max_queue_size are rejected.
+    async def main():
+        predictor = FakeAsyncPredictor()
+        async with Batcher(
+            predictor.predict_batch, max_batch_size=8, max_wait_ms=0, max_queue_size=2
+        ) as batcher:
+            results = await asyncio.wait_for(
+                asyncio.gather(
+                    *(batcher.submit(n) for n in range(11)), return_exceptions=True
+                ),
+                TIMEOUT,
+            )
+        return results
+
+    results = asyncio.run(main())
+
+    assert results[:10] == [n * 2 for n in range(10)]
+    assert isinstance(results[10], BatcherQueueFullError)
+
+
+def test_a_caller_cancelled_while_queued_frees_its_slot():
+    async def main():
+        predictor = BlockedPredictor()
+        async with Batcher(
+            predictor.predict_batch,
+            max_batch_size=1,
+            max_wait_ms=0,
+            max_queue_size=1,
+        ) as batcher:
+            running = asyncio.create_task(batcher.submit(0))
+            await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+            abandoned = asyncio.create_task(batcher.submit(1))
+            await _until(lambda: batcher._in_flight == 2)
+            abandoned.cancel()
+            await asyncio.wait({abandoned}, timeout=TIMEOUT)
+            # Its entry is still on the queue, but no longer takes the slot.
+            accepted = asyncio.create_task(batcher.submit(2))
+            await _until(lambda: batcher._in_flight == 2)
+            predictor.release.set()
+            return await asyncio.wait_for(asyncio.gather(running, accepted), TIMEOUT)
+
+    assert asyncio.run(main()) == [0, 4]
+
+
+def test_without_max_queue_size_every_submission_waits():
+    async def main():
+        predictor = BlockedPredictor()
+        async with Batcher(
+            predictor.predict_batch, max_batch_size=2, max_wait_ms=0
+        ) as batcher:
+            running = [asyncio.create_task(batcher.submit(n)) for n in range(2)]
+            await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+            queued = [asyncio.create_task(batcher.submit(n)) for n in range(2, 50)]
+            await _until(lambda: batcher._in_flight == 50)
+            assert not any(task.done() for task in running + queued)
+            predictor.release.set()
+            return await asyncio.wait_for(asyncio.gather(*running, *queued), TIMEOUT)
+
+    assert asyncio.run(main()) == [n * 2 for n in range(50)]
+
+
+def test_names_the_predictor_behind_a_partial():
+    predictor = FakeAsyncPredictor()
+    batcher = Batcher(
+        functools.partial(predictor.predict_batch), max_batch_size=1, max_wait_ms=0
+    )
+    assert batcher._name == "FakeAsyncPredictor.predict_batch"
