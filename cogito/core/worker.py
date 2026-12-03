@@ -7,6 +7,7 @@ import json
 import logging
 import multiprocessing
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -88,6 +89,8 @@ STOP_MESSAGE = "stop"
 #   {"type": "result", "id": str, "status": "error", "error_type": str,
 #    "message": str, "traceback": str}
 #   {"type": "gpu_fault"}   sent last by a worker a fatal GPU fault takes down
+#   {"type": "batch_metrics", "queue_waits": [float]}   a batching worker is
+#    about to run a batch: how long each of its requests queued, in seconds
 # Responses travel as JSON text, never pickled: a pickled value may reference a
 # type from the predictor module (even a str/int/float subclass), and unpickling
 # it would import that module in the gateway.
@@ -95,6 +98,7 @@ PREDICT_MESSAGE = "predict"
 CANCEL_MESSAGE = "cancel"
 RESULT_MESSAGE = "result"
 GPU_FAULT_MESSAGE = "gpu_fault"
+BATCH_METRICS_MESSAGE = "batch_metrics"
 
 
 def _qualified_name(cls: type) -> str:
@@ -759,10 +763,12 @@ def _serve_batched(
     """
     if event_loop is None:
         event_loop = _EventLoopThread(f"cogito-worker-{spec.name}-loop")
+    metrics_sender = _BatchMetricsSender(reply, f"cogito-worker-{spec.name}-metrics")
     batcher = Batcher(
         functools.partial(_run_batch, predictor, reply),
         max_batch_size=spec.max_batch_size,
         max_wait_ms=spec.max_wait_ms,
+        on_batch=metrics_sender.send,
     )
     item_model = batch_item_model(predictor)
 
@@ -808,6 +814,56 @@ def _serve_batched(
             # Their responses, sent once the batcher resolved them.
             wait_futures(jobs)
             event_loop.close()
+            metrics_sender.close()
+
+
+class _BatchMetricsSender:
+    """
+    The on_batch of a batching worker: sends each batch report to the gateway,
+    which serves /metrics and records it (see cogito.core.metrics.record_batch).
+
+    Reports are sent by a thread of their own, off the event loop and off the
+    threads that run batches and send results, as a send may block on a full
+    pipe. At most MAX_PENDING reports wait for it: past that, while the pipe is
+    backed up, new ones are dropped, so metrics never hold up serving.
+    """
+
+    MAX_PENDING = 64
+    _CLOSE = object()
+
+    def __init__(self, reply: Callable[[str], None], name: str):
+        self._reply = reply
+        self._pending: queue.Queue = queue.Queue(self.MAX_PENDING)
+        self._thread = threading.Thread(target=self._run, name=name, daemon=True)
+        self._thread.start()
+
+    def send(self, queue_waits: List[float]) -> None:
+        payload = json.dumps(
+            {"type": BATCH_METRICS_MESSAGE, "queue_waits": queue_waits}
+        )
+        try:
+            self._pending.put_nowait(payload)
+        except queue.Full:
+            _logger.debug("Dropping a batch report: the pipe is backed up")
+
+    def close(self, timeout: float = 1.0) -> None:
+        """Send what is pending, for up to timeout seconds, then stop."""
+        try:
+            self._pending.put(self._CLOSE, timeout=timeout)
+        except queue.Full:
+            return
+        self._thread.join(timeout)
+
+    def _run(self) -> None:
+        while True:
+            payload = self._pending.get()
+            if payload is self._CLOSE:
+                return
+            try:
+                # It swallows a closed pipe: the gateway is gone.
+                self._reply(payload)
+            except Exception:
+                _logger.debug("Unable to send a batch report", exc_info=True)
 
 
 async def _run_batch(
@@ -1206,6 +1262,9 @@ class PredictorWorker:
                     # with the same error, not as a plain crash.
                     self.gpu_fault_reported = True
                     self._fail_pending("fatal GPU fault in the worker", GPUFaultError)
+                    continue
+                if message.get("type") == BATCH_METRICS_MESSAGE:
+                    _record_batch(self.spec.name, message.get("queue_waits"))
                     continue
                 if message.get("type") != RESULT_MESSAGE:
                     continue
@@ -1944,6 +2003,26 @@ def _count_gpu_fault(devices: List[str], source: str) -> None:
             gpu_faults.add(1, {"device": device, "source": source})
     except Exception:
         _logger.warning("Unable to count the GPU fault", exc_info=True)
+
+
+def _record_batch(predictor: str, queue_waits: Any) -> None:
+    """Record a batch a worker reported; a malformed report is dropped."""
+    if not isinstance(queue_waits, list) or not all(
+        isinstance(wait, (int, float)) and not isinstance(wait, bool)
+        for wait in queue_waits
+    ):
+        _logger.warning(
+            "Dropping malformed batch metrics", extra={"predictor": predictor}
+        )
+        return
+    try:
+        # Imported here: worker processes import this module and must not set up
+        # the metrics exporter.
+        from cogito.core.metrics import record_batch
+
+        record_batch(predictor, queue_waits)
+    except Exception:
+        _logger.warning("Unable to record the batch metrics", exc_info=True)
 
 
 def _kill_worker(worker: PredictorWorker) -> None:

@@ -1344,6 +1344,10 @@ This approach ensures that traffic is only directed to your service when it's fu
 
   A value that cannot be told has no series, never `0`: a GPU NVML cannot read, a process NVML does not list on the GPU (e.g. under CUDA MPS), a process outside the host's PID namespace, or several predictors in process, which share one process. A scrape waits up to 2 seconds for the NVML read; past that, or when the read fails, it answers without GPU gauges rather than with stale ones. Each application exports only its own predictors. Like `/resources`, keep it off public ingress.
 
+- **Batching histograms**: exported for each predictor that enables batching, labelled with `predictor` (its class name in process, its name in worker mode, as the inference duration histogram):
+  - `batch_size`: the requests in each batch the predictor ran, one observation per batch. Buckets `1, 2, 4, 8, 16, 32, 64, 128, 256, 512`.
+  - `batch_queue_wait_milliseconds`: how long each batched request waited in the batcher's queue, from its submission to the dispatch of its batch, one observation per request. Buckets `0, 1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000`. A request cancelled while queued is not counted. In worker mode the batches are formed inside the worker, which reports each one to the gateway that serves `/metrics`: the wait starts when the worker receives the request, so it leaves out the trip from the gateway.
+
 #### Resources Endpoint
 
 - **URL**: `/resources`
