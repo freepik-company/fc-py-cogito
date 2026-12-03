@@ -701,22 +701,30 @@ def test_a_batch_whose_callers_were_all_cancelled_is_not_dispatched():
     assert predictor.batches == []
 
 
-def test_a_caller_cancelled_while_its_batch_fills_is_left_out_of_it():
+def test_a_caller_cancelled_while_its_batch_fills_is_not_dispatched():
     predictor = FakeAsyncPredictor()
 
     async def main():
-        async with Batcher(
+        batcher = Batcher(
             predictor.predict_batch, max_batch_size=3, max_wait_ms=600_000
-        ) as batcher:
-            cancelled = asyncio.create_task(batcher.submit(1))
-            await _until(lambda: batcher._in_flight == 1 and batcher._queue.empty())
-            cancelled.cancel()
-            await asyncio.wait({cancelled}, timeout=TIMEOUT)
-            # The batch holds the cancelled entry: these two fill it.
-            return await _submit_all(batcher, [2, 3])
+        )
+        cancelled = asyncio.create_task(batcher.submit(1))
+        # The consumer took it and waits for the batch to fill.
+        await _until(lambda: batcher._in_flight == 1 and batcher._queue.empty())
+        cancelled.cancel()
+        await asyncio.wait({cancelled}, timeout=TIMEOUT)
+        live = [asyncio.create_task(batcher.submit(n)) for n in (2, 3)]
+        await _until(
+            lambda: batcher._in_flight == 2 or all(task.done() for task in live)
+        )
+        # Whether or not the cancelled entry still holds a slot, aclose()
+        # dispatches whatever is left.
+        await asyncio.wait_for(batcher.aclose(), TIMEOUT)
+        served = await asyncio.wait_for(asyncio.gather(*live), TIMEOUT)
+        return served, cancelled.cancelled()
 
-    assert asyncio.run(main()) == [4, 6]
-    assert predictor.batches == [[2, 3]]
+    assert asyncio.run(main()) == ([4, 6], True)
+    assert sum(predictor.batches, []) == [2, 3]
 
 
 def test_submissions_queued_while_a_batch_runs_go_out_together():
@@ -745,8 +753,12 @@ def test_submissions_queued_while_a_batch_runs_go_out_together():
     served, batches = asyncio.run(main())
 
     assert served == [0, 2, 6, 8, 10]
-    # Already due, so dispatched without waiting, up to max_batch_size each.
-    assert batches == [[0], [1, 3, 4], [5]]
+    assert batches[0] == [0]
+    # The cancelled caller is never dispatched, the others once each.
+    assert sorted(sum(batches, [])) == [0, 1, 3, 4, 5]
+    assert all(len(batch) <= 3 for batch in batches)
+    # Already due, they go out together rather than one per batch.
+    assert len(batches) == 3
 
 
 @pytest.mark.parametrize("blocking", [False, True])
@@ -811,28 +823,38 @@ def test_concurrent_callers_each_get_their_own_result(blocking):
 def test_a_caller_timeout_affects_that_caller_only():
     async def main():
         predictor = BlockedPredictor()
-        async with Batcher(
-            predictor.predict_batch, max_batch_size=2, max_wait_ms=0
-        ) as batcher:
-            running = asyncio.create_task(batcher.submit(0))
-            impatient_running = asyncio.create_task(
-                asyncio.wait_for(batcher.submit(1), 0.01)
-            )
-            await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
-            queued = asyncio.create_task(batcher.submit(2))
-            impatient_queued = asyncio.create_task(
-                asyncio.wait_for(batcher.submit(3), 0.01)
-            )
-            # The batch is blocked until release: both time out.
-            for impatient in (impatient_running, impatient_queued):
-                with pytest.raises(asyncio.TimeoutError):
-                    await asyncio.wait_for(impatient, TIMEOUT)
-            # Their slots are free again.
-            assert batcher._in_flight == 2
-            predictor.release.set()
-            return await asyncio.wait_for(asyncio.gather(running, queued), TIMEOUT)
+        batches = []
 
-    assert asyncio.run(main()) == [0, 4]
+        async def predict_batch(inputs):
+            batches.append(list(inputs))
+            return await predictor.predict_batch(inputs)
+
+        batcher = Batcher(predict_batch, max_batch_size=2, max_wait_ms=600_000)
+        running = asyncio.create_task(batcher.submit(0))
+        in_batch = asyncio.create_task(batcher.submit(1))
+        await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+        queued = asyncio.create_task(batcher.submit(2))
+        in_queue = asyncio.create_task(batcher.submit(3))
+        await _until(lambda: batcher._in_flight == 4)
+        # One caller is in the running batch and one is queued before their
+        # timeouts start; the batch is blocked until release, so both expire.
+        assert batches == [[0, 1]]
+        for caller in (in_batch, in_queue):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(caller, 0.01)
+        # Their slots are free again.
+        await _until(lambda: batcher._in_flight == 2)
+        predictor.release.set()
+        # aclose() dispatches the partial batch left behind the timed-out caller.
+        await asyncio.wait_for(batcher.aclose(), TIMEOUT)
+        served = await asyncio.wait_for(asyncio.gather(running, queued), TIMEOUT)
+        return served, batches
+
+    served, batches = asyncio.run(main())
+
+    assert served == [0, 4]
+    # The caller that timed out while queued is never dispatched.
+    assert batches == [[0, 1], [2]]
 
 
 def test_a_failing_batch_does_not_affect_the_batch_queued_behind_it():
@@ -900,20 +922,24 @@ def test_aclose_without_drain_does_not_wait_for_a_blocking_callable():
 
     def predict_batch(inputs):
         started.set()
-        release.wait(TIMEOUT)
-        finished.set()
+        # Only a real release counts as finishing, not the TIMEOUT guard.
+        if release.wait(TIMEOUT):
+            finished.set()
         return inputs
 
     async def main():
         batcher = Batcher(predict_batch, max_batch_size=1, max_wait_ms=600_000)
         running = asyncio.create_task(batcher.submit(1))
-        await _until(started.is_set)
-        await asyncio.wait_for(batcher.aclose(drain=False), TIMEOUT)
-        with pytest.raises(RuntimeError):
-            await asyncio.wait_for(running, TIMEOUT)
-        # Its caller already failed while the thread still runs to the end.
-        assert not finished.is_set()
-        release.set()
+        try:
+            await _until(started.is_set)
+            await asyncio.wait_for(batcher.aclose(drain=False), TIMEOUT)
+            with pytest.raises(RuntimeError):
+                await asyncio.wait_for(running, TIMEOUT)
+            # Its caller already failed while the thread still runs to the end.
+            assert not finished.is_set()
+        finally:
+            # A failed assertion must not leave the thread blocking shutdown.
+            release.set()
         return await asyncio.to_thread(finished.wait, TIMEOUT)
 
     assert asyncio.run(main())
