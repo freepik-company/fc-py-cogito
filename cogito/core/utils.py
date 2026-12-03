@@ -48,6 +48,7 @@ from cogito.core.exceptions import (
     ModelDownloadError,
     NoThreadsAvailableError,
     BadRequestError,
+    GPUFaultError,
     PredictorOutOfMemoryError,
     WorkerPredictionError,
     WorkerTimeoutError,
@@ -376,15 +377,18 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
     inputs = list(inputs)
     if overrides_predict_batch(predictor):
         results = await _call(predictor.predict_batch, inputs)
+        if isinstance(results, collections.abc.Sequence) and not isinstance(
+            results, (str, bytes)
+        ):
+            results = list(results)
         # Before the length check, so a batch failure keeps its own handler.
-        for result in results if isinstance(results, (list, tuple)) else ():
-            if isinstance(result, Exception) and fails_the_batch(result):
-                raise result
+        for result in results if isinstance(results, list) else ():
+            _raise_if_batch_failure(predictor, result)
         if not isinstance(results, list) or len(results) != len(inputs):
             raise ValueError(
                 f"{type(predictor).__name__}.predict_batch must return a list "
-                f"with one result per input: got {_describe(results)} for "
-                f"{len(inputs)} inputs"
+                f"or other sequence with one result per input: got "
+                f"{_describe(results)} for {len(inputs)} inputs"
             )
         return results
 
@@ -393,12 +397,25 @@ async def run_predict_batch(predictor: BasePredictor, inputs: List[Any]) -> List
 
 
 async def _predict_item(predictor: BasePredictor, kwargs: Dict[str, Any]) -> Any:
+    """predict's result for one input, or the Exception it returned or raised.
+
+    An error that fails the batch, returned or raised, is raised instead, so
+    the loop stops before the remaining inputs.
+    """
     try:
-        return await _call(predictor.predict, **kwargs)
+        result = await _call(predictor.predict, **kwargs)
     except Exception as e:
-        if fails_the_batch(e):
-            raise
-        return e
+        result = e
+    _raise_if_batch_failure(predictor, result)
+    return result
+
+
+def _raise_if_batch_failure(predictor: BasePredictor, result: Any) -> None:
+    if isinstance(result, Exception) and fails_the_batch(result):
+        failure = _batch_failure(predictor, result)
+        if failure is result:
+            raise result
+        raise failure from result
 
 
 # Resource and worker errors, answered by their own exception handlers. A
@@ -415,13 +432,38 @@ def fails_the_batch(error: Exception) -> bool:
 
     That is a resource or worker error: one of BATCH_FAILURE_ERRORS, a CUDA
     out-of-memory error, or a fatal CUDA error confirmed on the CUDA context,
-    as the worker classifies them.
+    as the worker classifies them. A BadRequestError never is, whatever its
+    message says, as in the worker.
     """
+    if isinstance(error, BadRequestError):
+        return False
     return (
         isinstance(error, BATCH_FAILURE_ERRORS)
-        or is_cuda_out_of_memory(error)
+        or _is_cuda_out_of_memory(error)
         or (is_fatal_gpu_error(error) and cuda_context_faulted())
     )
+
+
+def _is_cuda_out_of_memory(error: Exception) -> bool:
+    # Matched by message only on what torch and CUDA raise: a RuntimeError,
+    # torch's OutOfMemoryError included, so an echoed input does not match.
+    return isinstance(error, RuntimeError) and is_cuda_out_of_memory(error)
+
+
+def _batch_failure(predictor: BasePredictor, error: Exception) -> Exception:
+    """The exception its own handler answers for an error that fails the batch.
+
+    A raw CUDA out-of-memory error becomes a PredictorOutOfMemoryError and a
+    fatal CUDA error a GPUFaultError, as the worker client raises them.
+    """
+    if isinstance(error, BATCH_FAILURE_ERRORS):
+        return error
+    name = type(predictor).__name__
+    if _is_cuda_out_of_memory(error):
+        return PredictorOutOfMemoryError(
+            name, None, _error_message(error), _format_traceback(error)
+        )
+    return GPUFaultError(name, f"fatal GPU fault: {_error_message(error)}")
 
 
 def batch_item_responses(
@@ -480,9 +522,7 @@ def _item_error_response(
         predictor = error.predictor
     else:
         message = _error_message(error)
-        error_traceback = "".join(
-            traceback.format_exception(type(error), error, error.__traceback__)
-        )
+        error_traceback = _format_traceback(error)
     logging.error(
         "batch item failed: %s\n%s",
         message,
@@ -493,6 +533,10 @@ def _item_error_response(
         message=message,
         traceback=error_traceback if return_traceback else None,
     )
+
+
+def _format_traceback(error: Exception) -> str:
+    return "".join(traceback.format_exception(type(error), error, error.__traceback__))
 
 
 def _error_message(error: Exception) -> str:

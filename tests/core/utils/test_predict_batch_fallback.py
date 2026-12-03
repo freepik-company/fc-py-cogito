@@ -119,6 +119,16 @@ class TupleBatch(SyncBatch):
         return tuple(Result(length=0) for _ in inputs)
 
 
+class DictBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]):
+        return {index: Result(length=0) for index, _ in enumerate(inputs)}
+
+
+class StrBatch(SyncBatch):
+    def predict_batch(self, inputs: List[Item]):
+        return "ab"
+
+
 def run_on_loop(predictor, inputs):
     async def main():
         return threading.get_ident(), await run_predict_batch(predictor, inputs)
@@ -240,8 +250,17 @@ class TestMappingInputsAreValidated(unittest.TestCase):
 
 
 class TestOverrideResultLength(unittest.TestCase):
-    def test_wrong_length_or_non_list_result_raises(self):
-        cases = [(ShortBatch, "got 1 results for 2 inputs"), (TupleBatch, "got tuple")]
+    def test_a_tuple_result_is_accepted_as_a_list(self):
+        results = run(TupleBatch(), [Item(text="a"), Item(text="b")])
+
+        self.assertEqual(results, [Result(length=0), Result(length=0)])
+
+    def test_wrong_length_or_non_sequence_result_raises(self):
+        cases = [
+            (ShortBatch, "got 1 results for 2 inputs"),
+            (DictBatch, "got dict"),
+            (StrBatch, "got str"),
+        ]
         for predictor_class, message in cases:
             with self.subTest(predictor=predictor_class.__name__):
                 with self.assertRaisesRegex(ValueError, message):

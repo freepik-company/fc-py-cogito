@@ -1,14 +1,21 @@
 import asyncio
+import json
 import unittest
 from typing import Annotated, Dict, List, Optional, Sequence, Tuple, Union
 from unittest import mock
 
+from fastapi import FastAPI
 from pydantic import BaseModel, Field, ValidationError
 
 from cogito import BasePredictor
 from cogito.api.responses import BatchItemError, ErrorResponse
+from cogito.core.exceptioin_handlers import (
+    predictor_out_of_memory_exception_handler,
+    worker_unavailable_exception_handler,
+)
 from cogito.core.exceptions import (
     BadRequestError,
+    GPUFaultError,
     PredictorOutOfMemoryError,
     WorkerPredictionError,
     WorkerTimeoutError,
@@ -90,14 +97,34 @@ class AsyncRaisesError(RaisesError):
         return RaisesError.predict(self, text)
 
 
+class OutOfMemoryError(RuntimeError):
+    """Stands for torch.OutOfMemoryError, matched by class and module."""
+
+
+OutOfMemoryError.__module__ = "torch.cuda"
+
+
 def batch_failures():
     return [
         PredictorOutOfMemoryError("P", None, "out of memory"),
         WorkerTimeoutError("P", 1.0),
         WorkerUnavailableError("P", "down"),
+        GPUFaultError("P", "fatal GPU fault"),
         RuntimeError(CUDA_OOM),
+        OutOfMemoryError("Tried to allocate 2.00 GiB"),
         RuntimeError(CUDA_FAULT),
     ]
+
+
+def raised_as(error):
+    """The exception a batch failure is raised as: raw CUDA errors are wrapped."""
+    if isinstance(error, (PredictorOutOfMemoryError, WorkerUnavailableError)):
+        return type(error)
+    if isinstance(error, WorkerTimeoutError):
+        return WorkerTimeoutError
+    if CUDA_FAULT in str(error):
+        return GPUFaultError
+    return PredictorOutOfMemoryError
 
 
 def batch_hint(hint):
@@ -116,6 +143,23 @@ class WrongLengthWithError(PredictOnly):
 
     def predict_batch(self, inputs: List[Item]) -> List[Result]:
         return [self.error]
+
+
+class ReturnsFromPredict(PredictOnly):
+    """A predict that returns the error it was built with for "boom"."""
+
+    def __init__(self, error: Exception):
+        self.error = error
+        self.calls = []
+
+    def predict(self, text: str) -> Result:
+        self.calls.append(text)
+        return self.error if text == "boom" else Result(length=len(text))
+
+
+class AsyncReturnsFromPredict(ReturnsFromPredict):
+    async def predict(self, text: str) -> Result:
+        return ReturnsFromPredict.predict(self, text)
 
 
 class EmptyMessage(Exception):
@@ -200,6 +244,21 @@ class TestBatchFailures(unittest.TestCase):
             self.assertFalse(fails_the_batch(ValueError("item")))
             self.assertFalse(fails_the_batch(BadRequestError("bad input")))
 
+    def test_a_bad_request_is_never_a_batch_failure(self):
+        error = BadRequestError(f"unsupported prompt: {CUDA_OOM}")
+
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            self.assertFalse(fails_the_batch(error))
+            self.assertFalse(fails_the_batch(BadRequestError(CUDA_FAULT)))
+        results = run(RaisesError(error), [{"text": "boom"}, {"text": "a"}])
+        self.assertIs(results[0], error)
+        self.assertEqual(results[1], Result(length=1))
+
+    def test_an_out_of_memory_message_matches_only_runtime_errors(self):
+        self.assertFalse(fails_the_batch(ValueError(f"bad prompt: {CUDA_OOM}")))
+        self.assertTrue(fails_the_batch(RuntimeError(CUDA_OOM)))
+        self.assertTrue(fails_the_batch(OutOfMemoryError("no message match")))
+
     def test_a_fatal_cuda_message_without_a_faulted_context_is_an_item_error(self):
         with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=False):
             self.assertFalse(fails_the_batch(RuntimeError(CUDA_FAULT)))
@@ -208,21 +267,92 @@ class TestBatchFailures(unittest.TestCase):
         with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
             for error in batch_failures():
                 with self.subTest(error=repr(error)):
-                    with self.assertRaises(type(error)) as raised_error:
+                    with self.assertRaises(raised_as(error)) as raised_error:
                         run(ReturnsError(error), ITEMS)
-                    self.assertIs(raised_error.exception, error)
+                    self.assert_raised_for(raised_error.exception, error)
+
+    def assert_raised_for(self, exception, error):
+        """exception is error itself, or wraps a raw CUDA error as its cause."""
+        if raised_as(error) is type(error):
+            self.assertIs(exception, error)
+        else:
+            self.assertIs(exception.__cause__, error)
+            self.assertEqual(exception.predictor, "ReturnsError")
+
+    def test_raw_cuda_errors_are_wrapped_as_the_worker_client_does(self):
+        with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
+            with self.assertRaises(PredictorOutOfMemoryError) as oom:
+                run(ReturnsError(raised(RuntimeError(CUDA_OOM))), ITEMS)
+            with self.assertRaises(GPUFaultError) as fault:
+                run(ReturnsError(RuntimeError(CUDA_FAULT)), ITEMS)
+
+        self.assertEqual(oom.exception.message, CUDA_OOM)
+        self.assertIsNone(oom.exception.gpu_memory_limit)
+        self.assertIn("RuntimeError: CUDA out of memory", oom.exception.traceback)
+        self.assertIn(f"fatal GPU fault: {CUDA_FAULT}", str(fault.exception))
+
+    def test_the_wrapped_errors_get_their_registered_responses(self):
+        app = FastAPI()
+        app.add_exception_handler(
+            PredictorOutOfMemoryError, predictor_out_of_memory_exception_handler
+        )
+        app.add_exception_handler(
+            WorkerUnavailableError, worker_unavailable_exception_handler
+        )
+
+        def respond(error):
+            with mock.patch(
+                "cogito.core.utils.cuda_context_faulted", return_value=True
+            ):
+                with self.assertRaises(Exception) as raised_error:
+                    run(ReturnsError(error), ITEMS)
+            exception = raised_error.exception
+            # Looked up along the MRO, as Starlette does.
+            handler = next(
+                app.exception_handlers[cls]
+                for cls in type(exception).__mro__
+                if cls in app.exception_handlers
+            )
+            return asyncio.run(handler(None, exception))
+
+        oom = respond(RuntimeError(CUDA_OOM))
+        fault = respond(RuntimeError(CUDA_FAULT))
+
+        self.assertEqual(oom.status_code, 500)
+        self.assertIn("ran out of GPU memory", json.loads(oom.body)["detail"])
+        self.assertEqual(fault.status_code, 503)
+        self.assertIn("fatal GPU fault", json.loads(fault.body)["detail"])
 
     def test_raised_by_predict_it_stops_the_batch(self):
+        self.assert_the_loop_stops((RaisesError, AsyncRaisesError))
+
+    def test_returned_by_predict_it_stops_the_batch(self):
+        self.assert_the_loop_stops((ReturnsFromPredict, AsyncReturnsFromPredict))
+
+    def assert_the_loop_stops(self, predictor_classes):
         with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=True):
-            for predictor_class in (RaisesError, AsyncRaisesError):
+            for predictor_class in predictor_classes:
                 for error in batch_failures():
                     with self.subTest(predictor=predictor_class.__name__, error=error):
                         predictor = predictor_class(error)
                         inputs = [{"text": "a"}, {"text": "boom"}, {"text": "c"}]
 
-                        with self.assertRaises(type(error)):
+                        with self.assertRaises(raised_as(error)):
                             run(predictor, inputs)
                         self.assertEqual(predictor.calls, ["a", "boom"])
+
+    def test_returned_item_errors_do_not_stop_the_batch(self):
+        for predictor_class in (ReturnsFromPredict, AsyncReturnsFromPredict):
+            with self.subTest(predictor=predictor_class.__name__):
+                error = ValueError("item")
+                predictor = predictor_class(error)
+
+                results = run(
+                    predictor, [{"text": "a"}, {"text": "boom"}, {"text": "c"}]
+                )
+
+                self.assertIs(results[1], error)
+                self.assertEqual(predictor.calls, ["a", "boom", "c"])
 
     def test_raised_item_errors_do_not_stop_the_batch(self):
         for predictor_class in (RaisesError, AsyncRaisesError):
@@ -242,9 +372,12 @@ class TestBatchFailures(unittest.TestCase):
                 with self.subTest(error=repr(error)):
                     predictor = WrongLengthWithError(error)
 
-                    with self.assertRaises(type(error)) as raised_error:
+                    with self.assertRaises(raised_as(error)) as raised_error:
                         run(predictor, ITEMS)
-                    self.assertIs(raised_error.exception, error)
+                    if raised_as(error) is type(error):
+                        self.assertIs(raised_error.exception, error)
+                    else:
+                        self.assertIs(raised_error.exception.__cause__, error)
 
     def test_a_wrong_length_with_only_item_errors_still_raises(self):
         predictor = WrongLengthWithError(BadRequestError("bad input"))
