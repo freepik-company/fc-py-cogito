@@ -52,7 +52,7 @@ KEPT_SUM = KEPT_ELEMENTS * (KEPT_ELEMENTS - 1) // 2
 # A kernel storing to the address it is given: 0 is an illegal memory access.
 FAULT_PTX = b"""
 .version 7.0
-.target sm_80
+.target sm_70
 .address_size 64
 .visible .entry fault(.param .u64 address)
 {
