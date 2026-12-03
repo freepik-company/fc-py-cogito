@@ -735,8 +735,9 @@ def fails_the_batch(error: Exception) -> bool:
 
 def _is_cuda_out_of_memory(error: Exception) -> bool:
     # Matched by message only on what torch and CUDA raise: a RuntimeError,
-    # torch's OutOfMemoryError included, so an echoed input does not match.
-    return isinstance(error, RuntimeError) and is_cuda_out_of_memory(error)
+    # torch's OutOfMemoryError included, so an echoed input does not match. The
+    # RuntimeError may be anywhere in the chain, e.g. re-raised as another error.
+    return is_cuda_out_of_memory(error, message_types=(RuntimeError,))
 
 
 def _batch_failure(predictor: BasePredictor, error: Exception) -> Exception:
