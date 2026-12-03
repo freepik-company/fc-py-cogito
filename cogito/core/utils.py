@@ -20,6 +20,7 @@ from typing import (
     List,
     Optional,
     Sequence,
+    Set,
     Tuple,
     Union,
     get_args,
@@ -35,7 +36,7 @@ except ImportError:
     from pydantic.fields import Field
 
 from fastapi.exceptions import RequestValidationError
-from pydantic import BaseModel, ValidationError
+from pydantic import AliasChoices, AliasPath, BaseModel, ValidationError
 from pydantic import Field as PydanticField
 from pydantic import create_model
 
@@ -246,6 +247,8 @@ def wrap_handler(
                     PredictorOutOfMemoryError,
                     WorkerTimeoutError,
                     WorkerUnavailableError,
+                    # A batched worker route validates the predict_batch item.
+                    RequestValidationError,
                 ):
                     # Answered by their exception handlers.
                     raise
@@ -390,9 +393,9 @@ def _batched_handler(
     whole request, its wait for the batch included.
     """
     is_async = inspect.iscoroutinefunction(original_handler)
-    item_model = _batch_item_model(getattr(original_handler, "__self__", None))
+    item_model = batch_item_model(getattr(original_handler, "__self__", None))
     if item_model is not None:
-        _check_batch_item_model(item_model, input_model)
+        check_batch_item_model(item_model, input_model)
 
     async def handler(input: input_model):
         try:
@@ -403,7 +406,7 @@ def _batched_handler(
         item = input
         if item_model is not None:
             try:
-                item = item_model(**dict_input)
+                item = item_model(**batch_item_inputs(item_model, dict_input))
             except ValidationError as e:
                 raise RequestValidationError(e.errors(), body=dict_input) from e
 
@@ -473,17 +476,61 @@ def _copy_error(error: Exception) -> Exception:
     return copy
 
 
-def _check_batch_item_model(item_model: type, input_model: type) -> None:
+def _field_input_names(name: str, field: Any) -> Set[str]:
+    """The inputs that can fill an item field: its name and validation aliases.
+
+    That is a string alias, each string choice of an AliasChoices, and the
+    top-level key (the first element, if a string) of an AliasPath, on its own
+    or as a choice.
+    """
+    names = {name}
+    for alias in (field.alias, field.validation_alias):
+        choices = alias.choices if isinstance(alias, AliasChoices) else [alias]
+        for choice in choices:
+            if isinstance(choice, AliasPath):
+                choice = choice.path[0] if choice.path else None
+            if isinstance(choice, str):
+                names.add(choice)
+    return names
+
+
+def _allows_extra(item_model: type) -> bool:
+    return getattr(item_model, "model_config", {}).get("extra") == "allow"
+
+
+def batch_item_inputs(item_model: type, inputs: Dict[str, Any]) -> Dict[str, Any]:
+    """The inputs of predict that build the item of predict_batch.
+
+    Only the inputs that can fill an item field (see _field_input_names) are
+    kept: a predict parameter that the item lacks is dropped, so an item model
+    that forbids extra fields still accepts every request. An item model that
+    allows extra fields gets every input, as its extras.
+    """
+    if _allows_extra(item_model):
+        return dict(inputs)
+    names = set()
+    for name, field in item_model.model_fields.items():
+        names |= _field_input_names(name, field)
+    return {name: value for name, value in inputs.items() if name in names}
+
+
+def check_batch_item_model(item_model: type, input_model: type) -> None:
     """Fail at startup if a request can never build the predict_batch item.
 
     Each request is validated with predict's request model, then built into
     the item of predict_batch from those fields, so every required field of
-    the item must be a parameter of predict. The other mismatches only warn.
+    the item must be filled by a parameter of predict, by its name or one of
+    its validation aliases. The other mismatches only warn.
     """
+    inputs = set(input_model.model_fields)
+    filled_by = {
+        name: _field_input_names(name, field) & inputs
+        for name, field in item_model.model_fields.items()
+    }
     missing = [
         name
         for name, field in item_model.model_fields.items()
-        if field.is_required() and name not in input_model.model_fields
+        if field.is_required() and not filled_by[name]
     ]
     if missing:
         raise TypeError(
@@ -491,19 +538,16 @@ def _check_batch_item_model(item_model: type, input_model: type) -> None:
             f"{', '.join(missing)}, which predict does not take: every batched "
             "request would be rejected"
         )
-    dropped = [
-        name for name in input_model.model_fields if name not in item_model.model_fields
-    ]
-    if dropped:
+    used = set().union(*filled_by.values())
+    dropped = [name for name in input_model.model_fields if name not in used]
+    if dropped and not _allows_extra(item_model):
         logging.warning(
             "predict takes %s, which the items of predict_batch (%s) do not: "
             "batched requests drop them",
             ", ".join(dropped),
             item_model.__name__,
         )
-    defaulted = [
-        name for name in item_model.model_fields if name not in input_model.model_fields
-    ]
+    defaulted = [name for name, inputs in filled_by.items() if not inputs]
     if defaulted:
         logging.warning(
             "The items of predict_batch (%s) take %s, which predict does not: "
@@ -513,9 +557,10 @@ def _check_batch_item_model(item_model: type, input_model: type) -> None:
         )
 
 
-def _batch_item_model(predictor: Any) -> Optional[type]:
+def batch_item_model(predictor: Any) -> Optional[type]:
     """The pydantic model of the items of the predictor's predict_batch override.
 
+    predictor is an instance or, for a predictor run in a worker, its class.
     None when the predictor does not override predict_batch, a duck-typed one
     without BasePredictor included: run_predict_batch then loops over predict.
     An override must take a list of a pydantic model, ``List[Item]`` or
@@ -527,6 +572,11 @@ def _batch_item_model(predictor: Any) -> Optional[type]:
         return None
     predict_batch = predictor.predict_batch
     parameters = list(signature(predict_batch).parameters)
+    # On the class, a plain method still takes self first.
+    if isinstance(predictor, type) and not isinstance(
+        inspect.getattr_static(predictor, "predict_batch"), (staticmethod, classmethod)
+    ):
+        parameters = parameters[1:]
     hint = get_type_hints(predict_batch).get(parameters[0]) if parameters else None
     args = get_args(hint)
     if (
@@ -536,8 +586,11 @@ def _batch_item_model(predictor: Any) -> Optional[type]:
         and issubclass(args[0], BaseModel)
     ):
         return args[0]
+    name = (
+        predictor.__name__ if isinstance(predictor, type) else type(predictor).__name__
+    )
     raise TypeError(
-        f"{type(predictor).__name__}.predict_batch must take a list of a pydantic "
+        f"{name}.predict_batch must take a list of a pydantic "
         f"model, e.g. List[Item], to batch requests: got {hint!r}"
     )
 
@@ -574,11 +627,12 @@ def _check_predict_batch_override(predict_batch):
 def overrides_predict_batch(predictor: BasePredictor) -> bool:
     """Whether the predictor's class, or a parent of it, overrides predict_batch.
 
-    A duck-typed predictor, not a BasePredictor, overrides it when it defines
-    one.
+    predictor is an instance or its class. A duck-typed predictor, not a
+    BasePredictor, overrides it when it defines one.
     """
+    predictor_class = predictor if isinstance(predictor, type) else type(predictor)
     predict_batch = getattr(
-        type(predictor), "predict_batch", BasePredictor.predict_batch
+        predictor_class, "predict_batch", BasePredictor.predict_batch
     )
     return predict_batch is not BasePredictor.predict_batch
 

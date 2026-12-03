@@ -27,7 +27,6 @@ from cogito.api.responses import (
 from cogito.core.batcher import Batcher
 from cogito.core.config import ConfigFile
 from cogito.core.config.v2.base import CogitoConfig as CogitoConfigV2
-from cogito.core.config.v2.batching import BatchingConfig
 from cogito.core.config.v2.route import RouteConfig
 from cogito.core.exceptioin_handlers import (
     bad_request_exception_handler,
@@ -51,11 +50,15 @@ from cogito.core.gateway import (
     build_worker_specs,
     forward_to_worker,
     load_predictor_class,
+    predictor_batching,
     predictor_threads,
 )
 from cogito.core.logging import get_logger
 from cogito.core.models import BasePredictor
 from cogito.core.utils import (
+    batch_item_model,
+    check_batch_item_model,
+    create_request_model,
     create_routes_semaphores,
     get_predictor_handler_return_type,
     instance_class,
@@ -218,14 +221,14 @@ class Application:
         )
         batching = None
         for predictor in predictors:
-            if _enabled_batching(predictor) is None:
+            if predictor_batching(predictor) is None:
                 continue
             if len(predictors) != 1:
                 raise ValueError(
                     f"predictor '{predictor.name}' enables batching, which is "
                     "only supported for a single predictor run in process"
                 )
-            batching = _enabled_batching(predictor)
+            batching = predictor_batching(predictor)
         if batching is not None:
             # BatchingConfig already requires max_batch_size and max_wait_ms
             # when batching is enabled.
@@ -310,14 +313,6 @@ class Application:
         _reject_overlapping_routes(routes)
 
         for predictor, route in routes:
-            if _enabled_batching(predictor) is not None:
-                raise ValueError(
-                    f"predictor '{predictor.name}' enables batching, which is "
-                    "not supported yet for a predictor run in a worker (see "
-                    "https://github.com/freepik-company/fc-py-cogito/issues/243)"
-                )
-
-        for predictor, route in routes:
             self._logger.info(
                 "Adding route",
                 extra={"route": route, "predictor": predictor.name},
@@ -326,14 +321,35 @@ class Application:
             response_model = get_predictor_handler_return_type(
                 predictor_class, name=predictor.name
             )
+            # Models and metrics are named after the predictor, not its class:
+            # two predictors may share a class name.
+            descriptor = f"{predictor.get_class.split(':')[0]}:{predictor.name}"
+            threads = predictor_threads(self.config, predictor)
+            batching = predictor_batching(predictor)
+            item_model = None
+            if batching is not None:
+                # The worker batches the requests, one message each: as in
+                # process, the route accepts max_batch_size plus
+                # batching.max_queue_size requests at once, the running batch
+                # included, and answers 429 past that. Unset, the queue takes
+                # the larger of the predictor's threads and max_batch_size.
+                threads = batching.max_batch_size + (
+                    batching.max_queue_size
+                    if batching.max_queue_size is not None
+                    else max(threads, batching.max_batch_size)
+                )
+                item_model = batch_item_model(predictor_class)
+            original_handler = forward_to_worker(
+                self.supervisor, predictor.name, predictor_class, item_model
+            )
+            if item_model is not None:
+                check_batch_item_model(
+                    item_model, create_request_model(descriptor, original_handler)[1]
+                )
             handler = wrap_handler(
-                # Models and metrics are named after the predictor, not its
-                # class: two predictors may share a class name.
-                descriptor=f"{predictor.get_class.split(':')[0]}:{predictor.name}",
-                original_handler=forward_to_worker(
-                    self.supervisor, predictor.name, predictor_class
-                ),
-                semaphore=asyncio.Semaphore(predictor_threads(self.config, predictor)),
+                descriptor=descriptor,
+                original_handler=original_handler,
+                semaphore=asyncio.Semaphore(threads),
                 response_model=response_model,
                 config=self.config,
             )
@@ -441,12 +457,6 @@ class Application:
     @classmethod
     def _get_default_logger(cls):
         return get_logger("cogito.app")
-
-
-def _enabled_batching(predictor) -> Optional[BatchingConfig]:
-    """The batching config of a v2 predictor, or None if it does not enable it."""
-    batching = predictor.get_batching
-    return batching if batching is not None and batching.enabled else None
 
 
 def _reject_overlapping_routes(routes) -> None:

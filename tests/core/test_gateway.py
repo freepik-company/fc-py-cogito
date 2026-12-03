@@ -5,13 +5,24 @@ import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
+from typing import List
 
 import pytest
+from fastapi.exceptions import RequestValidationError
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+)
 
 from cogito.core.config.file import ConfigFile
 from cogito.core.config.v2 import CogitoConfig
 from cogito.core.exceptions import AllocationError
 from cogito.core.gateway import build_worker_specs, forward_to_worker
+from cogito.core.utils import batch_item_inputs, batch_item_model
 from cogito.gpu import GPUDevice, GPUInventory, MIGDevice
 
 GB = 1024**3
@@ -73,6 +84,35 @@ def test_a_predictor_without_threads_takes_server_threads():
     )
 
     assert [spec.concurrency for spec in specs] == [2, 5]
+
+
+def test_a_predictor_that_enables_batching_batches_in_its_worker():
+    specs = build_worker_specs(
+        config(
+            (
+                "batched",
+                {"batching": {"enabled": True, "max_batch_size": 4, "max_wait_ms": 20}},
+            ),
+            (
+                "disabled",
+                {
+                    "batching": {
+                        "enabled": False,
+                        "max_batch_size": 4,
+                        "max_wait_ms": 20,
+                    }
+                },
+            ),
+            ("plain", {}),
+        ),
+        inventory=inventory(),
+    )
+
+    assert [(spec.max_batch_size, spec.max_wait_ms) for spec in specs] == [
+        (4, 20),
+        (None, None),
+        (None, None),
+    ]
 
 
 def test_fractions_share_a_device_and_whole_gpus_take_their_own():
@@ -326,3 +366,119 @@ def test_the_forward_function_takes_the_inputs_of_predict(predictor_class):
     assert list(inspect.signature(forward).parameters) == ["prompt", "steps"]
     assert asyncio.run(forward(prompt="cat", steps=2)) == "done"
     assert worker.inputs == {"prompt": "cat", "steps": 2}
+
+
+class Item(BaseModel):
+    prompt: str = Field(max_length=5)
+    steps: int = 4
+
+
+class BatchPredictor(MethodPredictor):
+    def predict_batch(self, items: List[Item]) -> List[str]: ...
+
+
+def test_the_item_model_of_a_batched_worker_comes_from_the_class():
+    assert batch_item_model(BatchPredictor) is Item
+    assert batch_item_model(MethodPredictor) is None
+
+
+def test_a_batched_forward_validates_each_request_as_an_item():
+    worker = RecordingWorker()
+    forward = forward_to_worker({"sdxl": worker}, "sdxl", BatchPredictor, Item)
+
+    assert asyncio.run(forward(prompt="cat", steps=2)) == "done"
+    assert worker.inputs == {"prompt": "cat", "steps": 2}
+    worker.inputs = None
+    with pytest.raises(RequestValidationError):
+        asyncio.run(forward(prompt="a long prompt", steps=2))
+    assert worker.inputs is None
+
+
+class AliasItem(BaseModel):
+    value: int = Field(0, alias="v")
+
+
+class ExcludedItem(BaseModel):
+    prompt: str
+    secret: str = Field(exclude=True)
+
+
+class PrefixItem(BaseModel):
+    prompt: str
+
+    @field_validator("prompt", mode="before")
+    @classmethod
+    def add_prefix(cls, value):
+        return f"x-{value}"
+
+
+class ForbidItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    prompt: str
+
+
+@pytest.mark.parametrize(
+    "item_model, inputs",
+    [
+        (AliasItem, {"v": 3}),
+        # The check drops what the item lacks, but the worker still gets it.
+        (ForbidItem, {"prompt": "cat", "seed": 7}),
+        (ExcludedItem, {"prompt": "cat", "secret": "s3cret"}),
+        (PrefixItem, {"prompt": "cat"}),
+    ],
+)
+def test_a_batched_forward_sends_the_original_inputs(item_model, inputs):
+    # A dump of the validated item is not always valid input to the same model:
+    # the worker builds the item itself, once, from what the request sent.
+    worker = RecordingWorker()
+    forward = forward_to_worker({"sdxl": worker}, "sdxl", MethodPredictor, item_model)
+
+    assert asyncio.run(forward(**inputs)) == "done"
+    assert worker.inputs == inputs
+
+
+class AliasedItem(BaseModel):
+    name: str
+    value: int = Field(0, alias="v")
+    seed: int = Field(0, validation_alias=AliasChoices("seed_value", "s"))
+    # An AliasPath reads into a top-level input: that input is kept.
+    steps: int = Field(0, validation_alias=AliasPath("opts", "steps"))
+    scale: int = Field(
+        0, validation_alias=AliasChoices("scale", AliasPath("config", "scale"))
+    )
+
+
+def test_batch_item_inputs_keeps_the_item_fields_and_their_aliases():
+    inputs = {
+        "name": "a",
+        "v": 1,
+        "s": 2,
+        "seed_value": 3,
+        "opts": {"steps": 4},
+        "config": {"scale": 5},
+        "extra": 6,
+    }
+
+    assert batch_item_inputs(AliasedItem, inputs) == {
+        "name": "a",
+        "v": 1,
+        "s": 2,
+        "seed_value": 3,
+        "opts": {"steps": 4},
+        "config": {"scale": 5},
+    }
+
+
+class AllowItem(BaseModel):
+    model_config = ConfigDict(extra="allow")
+
+    name: str
+
+
+def test_batch_item_inputs_keeps_every_input_of_an_item_that_allows_extras():
+    # predict_batch may read them from item.model_extra.
+    assert batch_item_inputs(AllowItem, {"name": "a", "seed": 1}) == {
+        "name": "a",
+        "seed": 1,
+    }
