@@ -48,6 +48,7 @@ from cogito.api.responses import (
 from cogito.core.batcher import BatchError, Batcher
 from cogito.core.config.file import ConfigFile
 from cogito.core.exceptions import (
+    BatcherClosedError,
     ModelDownloadError,
     NoThreadsAvailableError,
     BadRequestError,
@@ -374,13 +375,16 @@ def _batched_handler(
 
     The server.threads semaphore does not apply: with its default of 1 every
     batch would hold a single request and the others would get a 429. The
-    batcher's max_queue_size limits the requests waiting instead: a full
-    queue is answered with 429. A closed or stopped batcher is answered with
-    503, as an unavailable worker.
+    batcher's capacity limits the requests in flight instead, the running
+    batch included: a request past it is answered with 429. A closed or
+    stopped batcher is answered with 503, as an unavailable worker.
 
     An item that failed on its own (an Exception among the results of
     run_predict_batch) is answered as the single-item handler answers that
     error: a BadRequestError with 400, anything else with an ErrorResponse.
+    A whole batch that failed with a resource or worker error is answered by
+    that error's handler; with any other error, by a generic ErrorResponse
+    that names its type only, since its message may quote another request.
 
     inference_time_seconds and the inference duration histogram measure the
     whole request, its wait for the batch included.
@@ -409,39 +413,40 @@ def _batched_handler(
         except BatchError as e:
             # Every caller of the failed batch gets its own BatchError, but
             # they share its cause: it is never raised as is, so its traceback
-            # does not pick up the frames of each request.
+            # does not pick up the frames of each request. The batcher logged
+            # it once, with its traceback: each request logs a short line.
             error = e.__cause__ if isinstance(e.__cause__, Exception) else e
-            if isinstance(error, BadRequestError):
-                # predict_batch rejected the whole batch: its message may
-                # echo the input of another request in it, so this one gets
-                # a message of its own. The original stays in the log.
-                logging.error(
-                    "predict_batch raised BadRequestError for the whole batch",
-                    exc_info=(type(error), error, error.__traceback__),
-                )
-                return ErrorResponse(
-                    message=(
-                        "The batch of this request failed: predict_batch "
-                        "raised BadRequestError for the whole batch"
-                    ),
-                ).to_json_response()
-            if isinstance(error, _HANDLED_ERRORS):
+            logging.error(
+                "batched request failed: %s",
+                e,
+                extra={"predictor": class_name},
+            )
+            if isinstance(error, _HANDLED_ERRORS) and not isinstance(
+                error, BadRequestError
+            ):
                 raise _copy_error(error) from error
-        except NoThreadsAvailableError:
-            raise
-        except RuntimeError as e:
+            # Any other error the whole batch raised may quote the input of
+            # another request in it (a BadRequestError, a ValueError on its
+            # text...), so this one gets a generic message and no traceback.
+            return ErrorResponse(
+                message=(
+                    "The batch of this request failed: predict_batch raised "
+                    f"{type(error).__name__} for the whole batch"
+                ),
+            ).to_json_response()
+        except BatcherClosedError as e:
             # The batcher is closed or stopped, e.g. during a shutdown: the
             # request may be retried elsewhere.
             raise WorkerUnavailableError(class_name, str(e)) from e
-        else:
-            error = result if isinstance(result, Exception) else None
         end_time = time.time() - start_time
+        error = result if isinstance(result, Exception) else None
 
         if error is not None:
             if isinstance(error, _HANDLED_ERRORS):
                 # Answered by its exception handler from its message, never
-                # from its traceback.
-                raise error
+                # from its traceback. A copy: predict_batch may return the
+                # same instance for several items.
+                raise _copy_error(error) from error
             # Logged there; a WorkerPredictionError keeps the predictor's own
             # message and traceback.
             return _item_error_response(
@@ -473,7 +478,7 @@ def _check_batch_item_model(item_model: type, input_model: type) -> None:
 
     Each request is validated with predict's request model, then built into
     the item of predict_batch from those fields, so every required field of
-    the item must be a parameter of predict.
+    the item must be a parameter of predict. The other mismatches only warn.
     """
     missing = [
         name
@@ -495,6 +500,16 @@ def _check_batch_item_model(item_model: type, input_model: type) -> None:
             "batched requests drop them",
             ", ".join(dropped),
             item_model.__name__,
+        )
+    defaulted = [
+        name for name in item_model.model_fields if name not in input_model.model_fields
+    ]
+    if defaulted:
+        logging.warning(
+            "The items of predict_batch (%s) take %s, which predict does not: "
+            "batched requests always use their default",
+            item_model.__name__,
+            ", ".join(defaulted),
         )
 
 

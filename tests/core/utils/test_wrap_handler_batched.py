@@ -278,24 +278,24 @@ def test_a_closed_batcher_is_answered_as_an_unavailable_worker():
         asyncio.run(main())
 
 
-def test_a_failed_batch_gives_each_request_the_same_traceback():
+def test_a_failed_batch_does_not_send_its_message_to_its_requests():
     class Raises(SyncBatch):
         def predict_batch(self, inputs: List[Item]) -> List[Result]:
-            raise ValueError("the whole batch failed")
+            raise ValueError(f"could not read {inputs[0].text!r}")
 
     handler, _ = _batched(Raises(), max_batch_size=3, config=_config(True))
 
-    responses = asyncio.run(_call_all(handler, ["a", "b", "c"]))
+    responses = asyncio.run(_call_all(handler, ["secret-a", "b", "c"]))
 
-    bodies = [json.loads(response.body) for response in responses]
-    assert {body["message"] for body in bodies} == {"the whole batch failed"}
-    # The shared cause is not raised once per request: its traceback does not
-    # grow with the frames of the other requests.
-    tracebacks = {body["traceback"] for body in bodies}
-    assert len(tracebacks) == 1
-    [only] = tracebacks
-    assert "in predict_batch" in only
-    assert "in handler" not in only
+    for response in responses:
+        assert response.status_code == 500
+        body = json.loads(response.body)
+        assert "secret-a" not in json.dumps(body)
+        assert body["message"] == (
+            "The batch of this request failed: predict_batch raised ValueError "
+            "for the whole batch"
+        )
+        assert body.get("traceback") is None
 
 
 def test_a_handled_batch_failure_is_raised_as_a_copy_per_request():
@@ -505,3 +505,82 @@ def test_predict_parameters_the_item_lacks_are_warned_at_startup(caplog):
         _batched(DropsTimes())
 
     assert "predict takes times, which the items of predict_batch (Item)" in caplog.text
+
+
+def test_an_unexpected_batcher_error_is_not_answered_as_an_unavailable_worker(
+    monkeypatch,
+):
+    handler, batcher = _batched(SyncBatch(), max_batch_size=1, max_wait_ms=0)
+
+    async def submit(item):
+        raise RuntimeError("a bug in the batcher")
+
+    monkeypatch.setattr(batcher, "submit", submit)
+
+    with pytest.raises(RuntimeError, match="a bug in the batcher") as raised:
+        asyncio.run(_call_all(handler, ["a"]))
+    assert not isinstance(raised.value, WorkerUnavailableError)
+
+
+def test_a_failed_batch_logs_its_traceback_once(caplog):
+    class Raises(SyncBatch):
+        def predict_batch(self, inputs: List[Item]) -> List[Result]:
+            raise ValueError("the whole batch failed")
+
+    handler, _ = _batched(Raises(), max_batch_size=3)
+
+    with caplog.at_level("ERROR"):
+        asyncio.run(_call_all(handler, ["a", "b", "c"]))
+
+    with_traceback = [record for record in caplog.records if record.exc_info]
+    assert len(with_traceback) == 1
+    assert with_traceback[0].exc_info[1].args == ("the whole batch failed",)
+    per_request = [
+        record
+        for record in caplog.records
+        if record.getMessage().startswith("batched request failed")
+    ]
+    assert len(per_request) == 3
+    assert all("Traceback" not in record.getMessage() for record in per_request)
+
+
+def test_item_fields_predict_does_not_take_are_warned_at_startup(caplog):
+    class ItemWithMode(BaseModel):
+        text: str
+        mode: str = "fast"
+
+    class TakesMode(SyncBatch):
+        def predict_batch(self, inputs: List[ItemWithMode]) -> List[Result]:
+            return [Result(length=len(item.text)) for item in inputs]
+
+    with caplog.at_level("WARNING"):
+        _batched(TakesMode())
+
+    assert (
+        "The items of predict_batch (ItemWithMode) take mode, which predict does "
+        "not: batched requests always use their default"
+    ) in caplog.text
+
+
+def test_a_handled_error_shared_by_items_is_raised_as_a_copy_per_request():
+    class TimesOutEach(SyncBatch):
+        def predict_batch(self, inputs: List[Item]) -> List[Result]:
+            return [WorkerTimeoutError("TimesOutEach", 2)] * len(inputs)
+
+    handler, _ = _batched(TimesOutEach(), max_batch_size=2)
+
+    async def main():
+        return await asyncio.wait_for(
+            asyncio.gather(
+                *(handler(_request(handler, t)) for t in "ab"),
+                return_exceptions=True,
+            ),
+            TIMEOUT,
+        )
+
+    first, second = asyncio.run(main())
+
+    assert type(first) is type(second) is WorkerTimeoutError
+    assert first is not second
+    assert first.__cause__ is second.__cause__
+    assert str(first) == str(second)

@@ -51,6 +51,10 @@ class BatcherQueueFullError(NoThreadsAvailableError):
         Exception.__init__(self, f"The batch queue of {name} is full")
 
 
+class BatcherClosedError(RuntimeError):
+    """The batcher is closed or stopped, e.g. during a shutdown."""
+
+
 class BadRequestError(Exception):
     def __init__(self, message: str):
         super().__init__(message)

@@ -946,6 +946,7 @@ BATCH_PREDICTOR = textwrap.dedent(
         release = threading.Event()
 
         def predict_batch(self, inputs: List[Item]) -> List[int]:
+            Predictor.batches.append([item.value for item in inputs])
             BlockingPredictor.release.wait(5)
             return [item.value for item in inputs]
     """
@@ -1060,6 +1061,52 @@ def test_batching_in_worker_mode_is_not_supported_yet(
 
     with pytest.raises(ValueError, match="not supported yet .*issues/243"):
         Application(config_path)
+
+
+def test_under_sustained_load_the_batch_after_a_full_one_is_full(
+    tmp_path, batch_predictor, no_workers
+):
+    # server.threads is 1 by default: a full batch of 4 still queues up behind
+    # the running one, and only the request after it gets a 429.
+    config_path = write_v2_config(
+        tmp_path,
+        "batching: {enabled: true, max_batch_size: 4, max_wait_ms: 200}",
+        module="cogito_app_batch_predictor",
+    )
+    config_path_text = (
+        open(config_path).read().replace(":Predictor", ":BlockingPredictor")
+    )
+    open(config_path, "w").write(config_path_text)
+    application = Application(config_path)
+    module = sys.modules["cogito_app_batch_predictor"]
+
+    async def main():
+        async with application.app.router.lifespan_context(application.app):
+
+            def send(values):
+                return [
+                    asyncio.ensure_future(
+                        post(application.app, "/v1/echo", {"value": value})
+                    )
+                    for value in values
+                ]
+
+            running = send(range(4))
+            while not module.Predictor.batches:
+                await asyncio.sleep(0.01)
+            queued = send(range(4, 8))
+            while application._batcher._in_flight < 8:
+                await asyncio.sleep(0.01)
+            rejected = await post(application.app, "/v1/echo", {"value": 9})
+            module.BlockingPredictor.release.set()
+            served = await asyncio.wait_for(asyncio.gather(*running, *queued), 5)
+        return rejected, served
+
+    (rejected_status, _), served = asyncio.run(main())
+
+    assert rejected_status == 429
+    assert [status for status, _ in served] == [200] * 8
+    assert module.Predictor.batches == [[0, 1, 2, 3], [4, 5, 6, 7]]
 
 
 def test_a_full_batch_queue_is_answered_with_429(tmp_path, batch_predictor, no_workers):

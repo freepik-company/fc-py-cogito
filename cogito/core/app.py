@@ -242,10 +242,14 @@ class Application:
                 max_batch_size=batching.max_batch_size,
                 max_wait_ms=batching.max_wait_ms,
                 # The batched handler does not take the server.threads
-                # semaphore: server.threads bounds the requests waiting for a
-                # batch instead, beyond the one being filled. A request past
-                # that bound is answered with 429.
-                max_queue_size=self.config.cogito.get_server_threads,
+                # semaphore. The batcher accepts max_batch_size plus the larger
+                # of server.threads and max_batch_size requests in flight, the
+                # running batch included, so a full batch can always queue up
+                # behind the running one. A request past that is answered with
+                # 429.
+                max_queue_size=max(
+                    self.config.cogito.get_server_threads, batching.max_batch_size
+                ),
             )
 
         handler = wrap_handler(
