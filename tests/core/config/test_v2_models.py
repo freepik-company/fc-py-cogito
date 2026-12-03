@@ -121,10 +121,12 @@ def test_a_queue_smaller_than_the_batch_warns(caplog, max_queue_size, warns):
             max_queue_size=max_queue_size,
         )
 
-    assert (
-        "batching.max_queue_size (3) is smaller than batching.max_batch_size (4)"
-        in caplog.text
-    ) is warns
+    assert ("is smaller than batching.max_batch_size" in caplog.text) is warns
+    if warns:
+        assert (
+            "batching.max_queue_size (3) is smaller than batching.max_batch_size (4)"
+            in caplog.text
+        )
 
 
 def test_resources_default_to_no_gpu_constraint():
