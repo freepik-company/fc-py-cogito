@@ -64,13 +64,14 @@ class Batcher:
     without bound. A submission stops counting as soon as its caller gets the
     result, fails or is cancelled. Without it, the queue has no bound.
 
-    With max_queue_size, the entries of callers cancelled while queued are also
-    dropped from the queue once it holds twice the capacity, that is
-    2 * (max_batch_size + max_queue_size) entries, so callers that time out and
-    retry while a batch hangs cannot grow it, or keep their items in memory,
-    without bound. A caller cancelled once its batch is running frees
-    its slot while predict_batch still works on its item: the work under way may
-    exceed the capacity by up to max_batch_size items, the running batch.
+    The entries of callers cancelled while queued are dropped from the queue
+    once it holds twice as many entries as submissions in flight, so callers
+    that time out and retry while a batch hangs cannot grow it, or keep their
+    items in memory, without bound, with or without max_queue_size. With it, the
+    queue stays under 2 * (max_batch_size + max_queue_size) entries. A caller
+    cancelled once its batch is running frees its slot while predict_batch
+    still works on its item: the work under way may exceed the capacity by up to
+    max_batch_size items, the running batch.
 
     It does not depend on FastAPI. It runs on the event loop submit() is awaited
     on, in-process or inside a worker. Once that loop is closed, or its consumer
@@ -125,11 +126,10 @@ class Batcher:
             raise RuntimeError("The batcher runs on another event loop")
         if self._loop is not loop or self._consumer.done():
             self._start(loop)
-        if self._capacity is not None:
-            if self._in_flight >= self._capacity:
-                raise BatcherQueueFullError(self._name)
-            if self._queue.qsize() >= 2 * self._capacity:
-                self._drop_cancelled()
+        if self._capacity is not None and self._in_flight >= self._capacity:
+            raise BatcherQueueFullError(self._name)
+        if self._queue.qsize() >= 2 * max(self._in_flight, 1):
+            self._drop_cancelled()
         future = loop.create_future()
         self._queue.put_nowait((item, future, loop.time()))
         self._in_flight += 1
@@ -183,10 +183,11 @@ class Batcher:
 
         A cancelled caller frees its slot at once, but its entry, and the item it
         holds, stays queued until the consumer reaches it: while a batch hangs
-        and callers time out and retry, they would pile up without bound. Live
-        entries are fewer than the capacity, so this leaves fewer than that, and
-        it runs again only after at least as many submissions: the queue stays
-        under twice the capacity, at a constant cost per submission.
+        and callers time out and retry, they would pile up without bound. It
+        runs once the queue holds at least twice the submissions in flight, and
+        the live entries are at most those, so it drops at least as many entries
+        as it keeps: each entry is dropped once, so the queue stays under twice
+        the submissions in flight, plus one, at a constant cost per submission.
         """
         kept = []
         while not self._queue.empty():
