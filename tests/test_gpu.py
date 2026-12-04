@@ -272,6 +272,14 @@ def torch_error(module, name="OutOfMemoryError"):
         type("Custom", (torch_error("torch.cuda"),), {})("Allocation failed"),
         RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB"),
         RuntimeError("CUDA error: out of memory\nCUDA kernel errors might be ..."),
+        RuntimeError("cuda out of memory"),
+        RuntimeError("step 3 failed:\n  CUDA out of memory. Tried to allocate 2 GiB"),
+        # A traceback re-raised in the message, as torch's ExceptionWrapper does.
+        RuntimeError("Caught in replica 0.\nRuntimeError: CUDA out of memory. ..."),
+        RuntimeError(
+            "backend='inductor' raised:\nOutOfMemoryError: CUDA out of memory"
+        ),
+        RuntimeError("torch.OutOfMemoryError: CUDA error: out of memory"),
     ],
 )
 def test_is_cuda_out_of_memory(error):
@@ -286,19 +294,187 @@ def test_is_cuda_out_of_memory(error):
         torch_error("not_torch")("Allocation failed"),
         torch_error("torchvision")("Allocation failed"),
         torch_error("torch", name="AcceleratorError")("device-side assert"),
+        # Only quoting the message, e.g. echoing a request input.
+        ValueError("unsupported prompt: CUDA out of memory"),
+        RuntimeError("expected 'CUDA error: out of memory' in the log"),
+        ValueError("bad prompt: RuntimeError: CUDA out of memory"),
     ],
 )
 def test_is_not_cuda_out_of_memory(error):
     assert not is_cuda_out_of_memory(error)
 
 
-@pytest.mark.parametrize("raised", [RuntimeError, SystemExit, KeyboardInterrupt])
+@pytest.mark.parametrize("raised", [RuntimeError, SystemExit])
 def test_is_cuda_out_of_memory_never_raises(raised):
     class BrokenStr(Exception):
         def __str__(self):
             raise raised("cannot render")
 
     assert not is_cuda_out_of_memory(BrokenStr())
+
+
+@pytest.mark.parametrize("raised", [KeyboardInterrupt, GeneratorExit])
+def test_is_cuda_out_of_memory_lets_interruptions_through(raised):
+    class BrokenStr(Exception):
+        def __str__(self):
+            raise raised("interrupted")
+
+    with pytest.raises(raised):
+        is_cuda_out_of_memory(BrokenStr())
+
+
+def raised_from(error, cause=None, context=None, suppress_context=False):
+    """error with the given chain, as raise ... from ... inside an except sets it."""
+    error.__cause__ = cause
+    error.__context__ = context
+    error.__suppress_context__ = suppress_context
+    return error
+
+
+OOM = RuntimeError("CUDA out of memory. Tried to allocate 2.00 GiB")
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        raised_from(ValueError("predict failed"), cause=OOM, context=OOM),
+        raised_from(
+            ValueError("outer"),
+            cause=raised_from(KeyError("inner"), cause=torch_error("torch")("x")),
+        ),
+        # The chain Python prints: __cause__ wins over __context__.
+        raised_from(ValueError("outer"), cause=OOM, context=ValueError("other")),
+    ],
+)
+def test_is_cuda_out_of_memory_follows_the_chain(error):
+    assert is_cuda_out_of_memory(error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # Raised while handling an out-of-memory error, e.g. in a fallback.
+        raised_from(ValueError("bad item"), context=OOM),
+        raised_from(ValueError("bad item"), context=torch_error("torch")("x")),
+        raised_from(ValueError("predict failed"), context=OOM, suppress_context=True),
+    ],
+)
+def test_is_cuda_out_of_memory_does_not_follow_the_context(error):
+    assert not is_cuda_out_of_memory(error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # raise RuntimeError(f"inference failed: {oom}"), without "from".
+        raised_from(RuntimeError(f"inference failed: {OOM}"), context=OOM),
+        raised_from(
+            RuntimeError(f"step 3: step 2: {OOM}"),
+            context=raised_from(RuntimeError(f"step 2: {OOM}"), context=OOM),
+        ),
+        raised_from(
+            RuntimeError("retry failed: CUDA OOM"),
+            context=torch_error("torch")("CUDA OOM"),
+        ),
+    ],
+)
+def test_is_cuda_out_of_memory_follows_a_context_its_message_quotes(error):
+    assert is_cuda_out_of_memory(error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # Quoting it but suppressing it: raise ... from None.
+        raised_from(
+            RuntimeError(f"inference failed: {OOM}"), context=OOM, suppress_context=True
+        ),
+        # An empty message is in every message: it proves nothing.
+        raised_from(RuntimeError("inference failed"), context=torch_error("torch")()),
+        # Quoting only part of it.
+        raised_from(RuntimeError("failed: CUDA out of memory"), context=OOM),
+        # Only the inner link quotes its context: the walk stops at the outer one.
+        raised_from(
+            ValueError("predict failed"),
+            context=raised_from(RuntimeError(f"step 2: {OOM}"), context=OOM),
+        ),
+    ],
+)
+def test_is_cuda_out_of_memory_does_not_follow_an_unquoted_context(error):
+    assert not is_cuda_out_of_memory(error)
+
+
+def test_is_cuda_out_of_memory_follows_a_quoted_context_outside_message_types():
+    error = raised_from(KeyError(f"lookup: {OOM}"), context=OOM)
+    assert is_cuda_out_of_memory(error, message_types=(RuntimeError,))
+
+
+class BrokenStr(Exception):
+    def __str__(self):
+        raise AttributeError("cannot render")
+
+
+def test_is_cuda_out_of_memory_walks_past_a_broken_str():
+    assert is_cuda_out_of_memory(raised_from(BrokenStr(), cause=OOM))
+
+
+class Falsy(RuntimeError):
+    def __bool__(self):
+        return False
+
+
+def test_is_cuda_out_of_memory_follows_a_falsy_cause():
+    oom = Falsy(OOM.args[0])
+
+    assert is_cuda_out_of_memory(raised_from(ValueError("predict failed"), cause=oom))
+
+
+def test_a_fatal_cuda_error_later_in_the_chain_takes_precedence():
+    fault = raised_from(
+        RuntimeError("CUDA error: an illegal memory access was encountered"),
+        cause=OOM,
+    )
+
+    assert not is_cuda_out_of_memory(fault)
+    assert not is_cuda_out_of_memory(raised_from(ValueError("outer"), cause=fault))
+
+
+def test_is_cuda_out_of_memory_stops_on_a_cycle():
+    first, second = ValueError("first"), ValueError("second")
+    raised_from(first, cause=second)
+    raised_from(second, cause=first)
+
+    assert not is_cuda_out_of_memory(first)
+
+
+def test_is_cuda_out_of_memory_follows_a_bounded_chain():
+    def chain(length):
+        error = OOM
+        for index in range(length - 1):
+            error = raised_from(ValueError(f"wrapper {index}"), cause=error)
+        return error
+
+    assert is_cuda_out_of_memory(chain(gpu._EXCEPTION_CHAIN_LIMIT))
+    assert not is_cuda_out_of_memory(chain(gpu._EXCEPTION_CHAIN_LIMIT + 1))
+
+
+def test_message_types_restrict_the_message_match_per_link():
+    wrapped = raised_from(ValueError("predict failed"), cause=OOM)
+    echoed = raised_from(ValueError(OOM.args[0]), cause=KeyError("input"))
+    torch_oom = raised_from(ValueError("outer"), cause=torch_error("torch")("x"))
+
+    assert is_cuda_out_of_memory(wrapped, message_types=(RuntimeError,))
+    assert not is_cuda_out_of_memory(echoed, message_types=(RuntimeError,))
+    assert is_cuda_out_of_memory(torch_oom, message_types=(RuntimeError,))
+
+
+def test_message_types_restrict_the_fatal_check_per_link():
+    echoed_fault = raised_from(
+        ValueError("bad prompt: cuda an illegal memory access was encountered"),
+        cause=OOM,
+    )
+
+    assert is_cuda_out_of_memory(echoed_fault, message_types=(RuntimeError,))
 
 
 def test_describe_memory_cap():

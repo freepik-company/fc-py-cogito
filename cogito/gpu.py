@@ -134,29 +134,102 @@ def format_pinned_device_mem_limit(devices: str, limit_bytes: int) -> str:
 
 # Messages of a CUDA out-of-memory error: PyTorch's caching allocator, and the CUDA
 # runtime outside it (e.g. when the MPS cap stops a kernel or library allocation).
-_CUDA_OUT_OF_MEMORY_MESSAGES = ("cuda out of memory", "cuda error: out of memory")
+# Both open a line of the message, maybe after the name of the exception that raised
+# them (e.g. "RuntimeError: CUDA out of memory." in a traceback that torch's
+# ExceptionWrapper re-raises), so one only quoting them further into a line (e.g. an
+# error echoing a request input) does not match.
+_CUDA_OUT_OF_MEMORY_MESSAGE = re.compile(
+    r"^[ \t]*(?:[\w.]+(?:Error|Exception):[ \t]*)?"
+    r"(?:cuda out of memory|cuda error: out of memory)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+# How many exceptions of a chain is_cuda_out_of_memory looks at, at most.
+_EXCEPTION_CHAIN_LIMIT = 32
 
 
-def is_cuda_out_of_memory(error: BaseException) -> bool:
+def is_cuda_out_of_memory(
+    error: BaseException,
+    message_types: Tuple[type, ...] = (BaseException,),
+) -> bool:
     """
-    Whether error is a CUDA out-of-memory error, without importing torch.
+    Whether error is a CUDA out-of-memory error, or was raised from one, without
+    importing torch.
 
-    That is any torch OutOfMemoryError (torch.OutOfMemoryError,
-    torch.cuda.OutOfMemoryError) or subclass, or an error whose message is the one
-    of a CUDA out-of-memory error. It never raises.
+    A CUDA out-of-memory error is any torch OutOfMemoryError (torch.OutOfMemoryError,
+    torch.cuda.OutOfMemoryError) or subclass, or an error of message_types (any
+    exception by default) with a line of its message starting with "CUDA out of
+    memory" or "CUDA error: out of memory", maybe after an exception name such as
+    "RuntimeError: ", case ignored.
+
+    Its explicit causes are followed (raise ... from oom), so an out-of-memory error
+    re-raised as another one is found too. Its context (an error being handled when
+    it was raised) is followed only when the error's message quotes the context's
+    whole, non-empty message and the context is not suppressed (raise ... from None),
+    as in raise RuntimeError(f"inference failed: {oom}"): an error raised while
+    handling an out-of-memory error (e.g. in a fallback) was not caused by it. The
+    chain is followed until an error of message_types naming a fatal CUDA error (see
+    is_fatal_gpu_error), which takes precedence over an earlier out-of-memory error,
+    and for at most _EXCEPTION_CHAIN_LIMIT exceptions, against a cycle. An error
+    whose __str__ fails counts as one with an empty message.
+
+    It never raises, except a KeyboardInterrupt or GeneratorExit raised by an
+    error's __str__ while it runs.
     """
-    try:
-        for cls in type(error).__mro__:
-            if cls.__name__ == "OutOfMemoryError" and (
-                cls.__module__ == "torch" or cls.__module__.startswith("torch.")
-            ):
+    seen = set()
+    link: Optional[BaseException] = error
+    while link is not None and id(link) not in seen:
+        if len(seen) == _EXCEPTION_CHAIN_LIMIT:
+            return False
+        seen.add(id(link))
+        if _is_torch_out_of_memory(link):
+            return True
+        message = None
+        if isinstance(link, message_types):
+            message = _message_of(link)
+            if _CUDA_OUT_OF_MEMORY_MESSAGE.search(message):
                 return True
-        message = str(error).lower()
+            if _names_fatal_cuda_error(message):
+                return False
+        link = _next_link(link, message)
+    return False
+
+
+def _next_link(error: BaseException, message: Optional[str]) -> Optional[BaseException]:
+    """
+    The error is_cuda_out_of_memory looks at after error: its explicit cause, or
+    else its context if error's message (message, when already read) quotes it.
+    """
+    if error.__cause__ is not None:
+        return error.__cause__
+    context = error.__context__
+    if context is None or error.__suppress_context__:
+        return None
+    context_message = _message_of(context)
+    if not context_message:
+        return None
+    if message is None:
+        message = _message_of(error)
+    return context if context_message in message else None
+
+
+def _message_of(error: BaseException) -> str:
+    try:
+        return str(error)
+    except (KeyboardInterrupt, GeneratorExit):
+        raise
     except BaseException:
         # Even a SystemExit from a broken __str__: the caller is reporting a
         # failure already.
-        return False
-    return any(text in message for text in _CUDA_OUT_OF_MEMORY_MESSAGES)
+        return ""
+
+
+def _is_torch_out_of_memory(error: BaseException) -> bool:
+    return any(
+        cls.__name__ == "OutOfMemoryError"
+        and (cls.__module__ == "torch" or cls.__module__.startswith("torch."))
+        for cls in type(error).__mro__
+    )
 
 
 # Fatal CUDA errors: the context that hit one is unusable, and under MPS the fault
@@ -204,14 +277,20 @@ def is_fatal_gpu_error(error: BaseException) -> bool:
     memory access was encountered") and other frameworks report them. A CUDA
     out-of-memory error never is. It never raises.
     """
-    if is_cuda_out_of_memory(error):
-        return False
     try:
+        if _is_torch_out_of_memory(error):
+            return False
         message = str(error)
     except BaseException:
         # Even a SystemExit from a broken __str__: the caller is reporting a
         # failure already.
         return False
+    if _CUDA_OUT_OF_MEMORY_MESSAGE.search(message):
+        return False
+    return _names_fatal_cuda_error(message)
+
+
+def _names_fatal_cuda_error(message: str) -> bool:
     lowered = message.lower()
     for name, _code, text in _FATAL_CUDA_ERRORS:
         if name in message or ("cuda" in lowered and text.lower() in lowered):
