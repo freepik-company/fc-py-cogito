@@ -46,6 +46,12 @@ async def post(app, path, payload):
     POST payload to path through the whole ASGI app (middleware and exception
     handlers included), without an HTTP client: httpx is not a dependency.
     """
+    status, _, body = await post_with_headers(app, path, payload)
+    return status, body
+
+
+async def post_with_headers(app, path, payload):
+    """Like post(), but also returns the response headers, names lowercased."""
     body = json.dumps(payload).encode()
     scope = {
         "type": "http",
@@ -75,9 +81,13 @@ async def post(app, path, payload):
 
     await app(scope, receive, send)
     [start] = [m for m in sent if m["type"] == "http.response.start"]
-    return start["status"], b"".join(
+    headers = {
+        name.decode().lower(): value.decode() for name, value in start["headers"]
+    }
+    body = b"".join(
         m.get("body", b"") for m in sent if m["type"] == "http.response.body"
     )
+    return start["status"], headers, body
 
 
 def test_out_of_memory_in_a_route_is_answered_with_the_predictor_and_its_cap(
@@ -296,13 +306,14 @@ def test_v2_single_predictor_route_runs_its_threads_at_once(
         for _ in range(20):
             await asyncio.sleep(0)
         # The predictor declares threads: 3, so a fourth call is turned away.
-        rejected = await post(app, "/v1/echo", {"value": 3})
+        rejected = await post_with_headers(app, "/v1/echo", {"value": 3})
         sys.modules["cogito_app_blocking_predictor"].release.set()
         return rejected, await asyncio.gather(*busy)
 
-    (rejected_status, _), served = asyncio.run(scenario())
+    (rejected_status, rejected_headers, _), served = asyncio.run(scenario())
 
     assert rejected_status == 429
+    assert rejected_headers["retry-after"] == "1"
     assert [status for status, _ in served] == [200, 200, 200]
 
 
@@ -1300,14 +1311,17 @@ def test_a_full_batch_queue_is_answered_with_429(tmp_path, batch_predictor, no_w
             ]
             while application._batcher._in_flight < 4:
                 await asyncio.sleep(0.01)
-            rejected = await post(application.app, "/v1/echo", {"value": 9})
+            rejected = await post_with_headers(
+                application.app, "/v1/echo", {"value": 9}
+            )
             module.BlockingPredictor.release.set()
             served = await asyncio.wait_for(asyncio.gather(*held), 5)
         return rejected, served
 
-    (rejected_status, rejected_body), served = asyncio.run(main())
+    (rejected_status, rejected_headers, _), served = asyncio.run(main())
 
     assert rejected_status == 429
+    assert rejected_headers["retry-after"] == "1"
     assert [status for status, _ in served] == [200, 200, 200, 200]
 
 
