@@ -65,9 +65,10 @@ class Batcher:
     result, fails or is cancelled. Without it, the queue has no bound.
 
     With max_queue_size, the entries of callers cancelled while queued are also
-    dropped from the queue once it holds twice that capacity, so callers that
-    time out and retry while a batch hangs cannot grow it, or keep their items
-    in memory, without bound. A caller cancelled once its batch is running frees
+    dropped from the queue once it holds twice the capacity, that is
+    2 * (max_batch_size + max_queue_size) entries, so callers that time out and
+    retry while a batch hangs cannot grow it, or keep their items in memory,
+    without bound. A caller cancelled once its batch is running frees
     its slot while predict_batch still works on its item: the work under way may
     exceed the capacity by up to max_batch_size items, the running batch.
 
