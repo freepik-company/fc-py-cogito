@@ -65,10 +65,11 @@ class Batcher:
     result, fails or is cancelled. Without it, the queue has no bound.
 
     The entries of callers cancelled while queued are dropped from the queue
-    once it holds twice as many entries as submissions in flight, so callers
-    that time out and retry while a batch hangs cannot grow it, or keep their
-    items in memory, without bound, with or without max_queue_size. With it, the
-    queue stays under 2 * (max_batch_size + max_queue_size) entries. A caller
+    when a submit finds the queue holding twice as many entries as submissions
+    in flight, so callers that time out and retry while a batch hangs cannot
+    grow it, or keep their items in memory, without bound, with or without
+    max_queue_size. With it, the queue stays under
+    2 * (max_batch_size + max_queue_size) entries. A caller
     cancelled once its batch is running frees its slot while predict_batch
     still works on its item: the work under way may exceed the capacity by up to
     max_batch_size items, the running batch.
@@ -186,8 +187,12 @@ class Batcher:
         and callers time out and retry, they would pile up without bound. It
         runs once the queue holds at least twice the submissions in flight, and
         the live entries are at most those, so it drops at least as many entries
-        as it keeps: each entry is dropped once, so the queue stays under twice
-        the submissions in flight, plus one, at a constant cost per submission.
+        as it keeps: each entry is dropped once, so the cost per submission is
+        constant (each sweep is charged to the entries it drops). The bound is
+        checked at submission time only: right after a submit the queue holds
+        fewer than twice the submissions in flight, plus one, but a later
+        cancellation lowers the count without sweeping, so the queue can exceed
+        it until the next submit (it never grows in between).
         """
         kept = []
         while not self._queue.empty():
