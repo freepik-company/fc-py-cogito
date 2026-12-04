@@ -26,6 +26,13 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
+# Seconds a client should wait before retrying a 429. Fixed: when the threads
+# or the batch queue free up depends on how long the running predictions take,
+# which is not known in advance (max_wait_ms only bounds how long a batch waits
+# to fill up, not how long it runs).
+RETRY_AFTER_SECONDS = 1
+
+
 async def too_many_requests_exception_handler(
     request: Request, exc: NoThreadsAvailableError
 ):
@@ -36,6 +43,7 @@ async def too_many_requests_exception_handler(
     return JSONResponse(
         status_code=status.HTTP_429_TOO_MANY_REQUESTS,
         content=jsonable_encoder({"detail": detail}),
+        headers={"Retry-After": str(RETRY_AFTER_SECONDS)},
     )
 
 
