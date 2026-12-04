@@ -1066,6 +1066,10 @@ def test_callers_that_time_out_and_retry_cannot_grow_the_queue_without_bound():
 
 
 def test_dropping_cancelled_entries_keeps_the_live_ones_in_order():
+    # Capacity 4: the running batch of 1 plus 3 queued. Each dead entry is
+    # cancelled before the next submission, so none is rejected, and the queue
+    # reaches 8 entries (2 live interleaved with 6 dead) with only 3 in flight:
+    # the next submission has to purge it.
     async def main():
         predictor = BlockedPredictor()
         batches = []
@@ -1077,18 +1081,34 @@ def test_dropping_cancelled_entries_keeps_the_live_ones_in_order():
         async with Batcher(
             predict_batch, max_batch_size=1, max_wait_ms=0, max_queue_size=3
         ) as batcher:
+            purges = []
+            drop_cancelled = batcher._drop_cancelled
+
+            def spy():
+                purges.append(batcher._queue.qsize())
+                drop_cancelled()
+
+            batcher._drop_cancelled = spy
+
             running = asyncio.create_task(batcher.submit(0))
             await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
             live = []
-            for n in range(1, 4):
-                live.append(asyncio.create_task(batcher.submit(n)))
-                dead = [asyncio.create_task(batcher.submit(-n)) for _ in range(3)]
-                await _until(lambda: batcher._in_flight == 4)
-                for task in dead:
+            for item in [1, -1, -2, 2, -3, -4, -5, -6]:
+                task = asyncio.create_task(batcher.submit(item))
+                await _until(lambda: batcher._in_flight == len(live) + 2)
+                if item > 0:
+                    live.append(task)
+                else:
                     task.cancel()
-                await asyncio.wait(dead, timeout=TIMEOUT)
+                    await asyncio.wait({task}, timeout=TIMEOUT)
+                    assert task.cancelled()
+            assert batcher._queue.qsize() == 8
+            assert purges == []
+
+            live.append(asyncio.create_task(batcher.submit(3)))
             await _until(lambda: batcher._in_flight == 4)
-            assert batcher._queue.qsize() < 8
+            assert purges == [8]
+            assert batcher._queue.qsize() == 3
             predictor.release.set()
             served = await asyncio.wait_for(asyncio.gather(running, *live), TIMEOUT)
         return served, batches
