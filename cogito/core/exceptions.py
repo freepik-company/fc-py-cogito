@@ -42,6 +42,12 @@ class PredictorSelectionError(ValueError):
 class NoThreadsAvailableError(Exception):
     def __init__(self, class_name: str):
         super().__init__(f"No threads available for {class_name}")
+        self.name = class_name
+
+    def __reduce__(self):
+        # args holds the formatted message, not the name __init__ takes: without
+        # this, unpickling would format the message a second time.
+        return type(self), (self.name,), self.__dict__
 
 
 class BatcherQueueFullError(NoThreadsAvailableError):
@@ -49,6 +55,7 @@ class BatcherQueueFullError(NoThreadsAvailableError):
 
     def __init__(self, name: str):
         Exception.__init__(self, f"The batch queue of {name} is full")
+        self.name = name
 
 
 class BatcherClosedError(RuntimeError):
