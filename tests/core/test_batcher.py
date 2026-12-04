@@ -7,8 +7,12 @@ from typing import List
 import pytest
 
 from cogito import BasePredictor
-from cogito.core.batcher import BatchError, Batcher
-from cogito.core.exceptions import BatcherQueueFullError, NoThreadsAvailableError
+from cogito.core.batcher import _STOP, BatchError, Batcher
+from cogito.core.exceptions import (
+    BatcherClosedError,
+    BatcherQueueFullError,
+    NoThreadsAvailableError,
+)
 
 # Generous bound for waits that should finish at once: it only fails a hang.
 TIMEOUT = 5
@@ -1117,6 +1121,41 @@ def test_dropping_cancelled_entries_keeps_the_live_ones_in_order():
 
     assert served == [0, 2, 4, 6]
     assert batches == [[0], [1], [2], [3]]
+
+
+def test_dropping_cancelled_entries_keeps_a_queued_stop_in_place():
+    # A queued _STOP (from aclose(drain=True)) survives the purge where it was:
+    # what is ahead of it is served, what is behind it fails as closed.
+    async def main():
+        predictor = BlockedPredictor()
+        batcher = Batcher(
+            predictor.predict_batch, max_batch_size=1, max_wait_ms=0, max_queue_size=3
+        )
+        running = asyncio.create_task(batcher.submit(0))
+        await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+        ahead = asyncio.create_task(batcher.submit(1))
+        await _until(lambda: batcher._in_flight == 2)
+        for item in range(-1, -7, -1):
+            dead = asyncio.create_task(batcher.submit(item))
+            await _until(lambda: batcher._in_flight == 3)
+            dead.cancel()
+            await asyncio.wait({dead}, timeout=TIMEOUT)
+        batcher._queue.put_nowait(_STOP)
+        assert batcher._queue.qsize() == 8
+
+        behind = asyncio.create_task(batcher.submit(2))
+        await _until(lambda: batcher._in_flight == 3)
+        assert batcher._queue.qsize() == 3
+        predictor.release.set()
+        served = await asyncio.wait_for(asyncio.gather(running, ahead), TIMEOUT)
+        await asyncio.wait({behind, batcher._consumer}, timeout=TIMEOUT)
+        return served, behind, batcher._consumer
+
+    served, behind, consumer = asyncio.run(main())
+
+    assert served == [0, 2]
+    assert consumer.done()
+    assert isinstance(behind.exception(), BatcherClosedError)
 
 
 @pytest.mark.parametrize(
