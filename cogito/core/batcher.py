@@ -64,6 +64,13 @@ class Batcher:
     without bound. A submission stops counting as soon as its caller gets the
     result, fails or is cancelled. Without it, the queue has no bound.
 
+    With max_queue_size, the entries of callers cancelled while queued are also
+    dropped from the queue once it holds twice that capacity, so callers that
+    time out and retry while a batch hangs cannot grow it, or keep their items
+    in memory, without bound. A caller cancelled once its batch is running frees
+    its slot while predict_batch still works on its item: the work under way may
+    exceed the capacity by up to max_batch_size items, the running batch.
+
     It does not depend on FastAPI. It runs on the event loop submit() is awaited
     on, in-process or inside a worker. Once that loop is closed, or its consumer
     has stopped, the next submit() starts over on the caller's loop; while it is
@@ -117,8 +124,11 @@ class Batcher:
             raise RuntimeError("The batcher runs on another event loop")
         if self._loop is not loop or self._consumer.done():
             self._start(loop)
-        if self._capacity is not None and self._in_flight >= self._capacity:
-            raise BatcherQueueFullError(self._name)
+        if self._capacity is not None:
+            if self._in_flight >= self._capacity:
+                raise BatcherQueueFullError(self._name)
+            if self._queue.qsize() >= 2 * self._capacity:
+                self._drop_cancelled()
         future = loop.create_future()
         self._queue.put_nowait((item, future, loop.time()))
         self._in_flight += 1
@@ -165,6 +175,27 @@ class Batcher:
             and not self._consumer.done()
             and not self._loop.is_closed()
         )
+
+    def _drop_cancelled(self) -> None:
+        """
+        Take the entries of callers cancelled while queued off the queue.
+
+        A cancelled caller frees its slot at once, but its entry, and the item it
+        holds, stays queued until the consumer reaches it: while a batch hangs
+        and callers time out and retry, they would pile up without bound. Live
+        entries are fewer than the capacity, so this leaves fewer than that, and
+        it runs again only after at least as many submissions: the queue stays
+        under twice the capacity, at a constant cost per submission.
+        """
+        kept = []
+        while not self._queue.empty():
+            entry = self._queue.get_nowait()
+            if entry is _STOP or not entry[1].done():
+                kept.append(entry)
+        # In order. A consumer woken for an entry dropped here finds the queue
+        # empty and waits again.
+        for entry in kept:
+            self._queue.put_nowait(entry)
 
     def _start(self, loop: asyncio.AbstractEventLoop) -> None:
         # Whatever a previous loop left queued belongs to that loop: its consumer

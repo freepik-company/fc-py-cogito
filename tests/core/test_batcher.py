@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import pickle
 import threading
 from typing import List
 
@@ -1029,3 +1030,82 @@ def test_an_on_batch_that_raises_cancelled_error_cancels_nothing():
 
     assert asyncio.run(main()) == [0, 2, 4, 6]
     assert predictor.batches == [[0, 1], [2, 3]]
+
+
+def test_callers_that_time_out_and_retry_cannot_grow_the_queue_without_bound():
+    # A batch hangs while callers keep timing out and retrying: each retry passes
+    # the capacity check, but the entries of the cancelled ones are dropped.
+    async def main():
+        predictor = BlockedPredictor()
+        async with Batcher(
+            predictor.predict_batch,
+            max_batch_size=1,
+            max_wait_ms=0,
+            max_queue_size=2,
+        ) as batcher:
+            running = asyncio.create_task(batcher.submit(0))
+            await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+            waiting = asyncio.create_task(batcher.submit(1))
+            await _until(lambda: batcher._in_flight == 2)
+            longest = 0
+            for n in range(100):
+                retry = asyncio.create_task(batcher.submit(100 + n))
+                await _until(lambda: batcher._in_flight == 3)
+                longest = max(longest, batcher._queue.qsize())
+                retry.cancel()
+                await asyncio.wait({retry}, timeout=TIMEOUT)
+            predictor.release.set()
+            served = await asyncio.wait_for(asyncio.gather(running, waiting), TIMEOUT)
+            return served, longest
+
+    served, longest = asyncio.run(main())
+
+    assert served == [0, 2]
+    # Twice the capacity of 3.
+    assert longest <= 6
+
+
+def test_dropping_cancelled_entries_keeps_the_live_ones_in_order():
+    async def main():
+        predictor = BlockedPredictor()
+        batches = []
+
+        async def predict_batch(inputs):
+            batches.append(list(inputs))
+            return await predictor.predict_batch(inputs)
+
+        async with Batcher(
+            predict_batch, max_batch_size=1, max_wait_ms=0, max_queue_size=3
+        ) as batcher:
+            running = asyncio.create_task(batcher.submit(0))
+            await asyncio.wait_for(predictor.started.wait(), TIMEOUT)
+            live = []
+            for n in range(1, 4):
+                live.append(asyncio.create_task(batcher.submit(n)))
+                dead = [asyncio.create_task(batcher.submit(-n)) for _ in range(3)]
+                await _until(lambda: batcher._in_flight == 4)
+                for task in dead:
+                    task.cancel()
+                await asyncio.wait(dead, timeout=TIMEOUT)
+            await _until(lambda: batcher._in_flight == 4)
+            assert batcher._queue.qsize() < 8
+            predictor.release.set()
+            served = await asyncio.wait_for(asyncio.gather(running, *live), TIMEOUT)
+        return served, batches
+
+    served, batches = asyncio.run(main())
+
+    assert served == [0, 2, 4, 6]
+    assert batches == [[0], [1], [2], [3]]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [BatcherQueueFullError("Model.predict_batch"), NoThreadsAvailableError("Model")],
+)
+def test_the_queue_full_errors_survive_a_pickle_round_trip(error):
+    copy = pickle.loads(pickle.dumps(error))
+
+    assert type(copy) is type(error)
+    assert str(copy) == str(error)
+    assert copy.name == error.name
