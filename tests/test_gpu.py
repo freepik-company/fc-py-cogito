@@ -363,6 +363,52 @@ def test_is_cuda_out_of_memory_does_not_follow_the_context(error):
     assert not is_cuda_out_of_memory(error)
 
 
+@pytest.mark.parametrize(
+    "error",
+    [
+        # raise RuntimeError(f"inference failed: {oom}"), without "from".
+        raised_from(RuntimeError(f"inference failed: {OOM}"), context=OOM),
+        raised_from(
+            RuntimeError(f"step 3: step 2: {OOM}"),
+            context=raised_from(RuntimeError(f"step 2: {OOM}"), context=OOM),
+        ),
+        raised_from(
+            RuntimeError("retry failed: CUDA OOM"),
+            context=torch_error("torch")("CUDA OOM"),
+        ),
+    ],
+)
+def test_is_cuda_out_of_memory_follows_a_context_its_message_quotes(error):
+    assert is_cuda_out_of_memory(error)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        # Quoting it but suppressing it: raise ... from None.
+        raised_from(
+            RuntimeError(f"inference failed: {OOM}"), context=OOM, suppress_context=True
+        ),
+        # An empty message is in every message: it proves nothing.
+        raised_from(RuntimeError("inference failed"), context=torch_error("torch")()),
+        # Quoting only part of it.
+        raised_from(RuntimeError("failed: CUDA out of memory"), context=OOM),
+        # Only the inner link quotes its context: the walk stops at the outer one.
+        raised_from(
+            ValueError("predict failed"),
+            context=raised_from(RuntimeError(f"step 2: {OOM}"), context=OOM),
+        ),
+    ],
+)
+def test_is_cuda_out_of_memory_does_not_follow_an_unquoted_context(error):
+    assert not is_cuda_out_of_memory(error)
+
+
+def test_is_cuda_out_of_memory_follows_a_quoted_context_outside_message_types():
+    error = raised_from(KeyError(f"lookup: {OOM}"), context=OOM)
+    assert is_cuda_out_of_memory(error, message_types=(RuntimeError,))
+
+
 class BrokenStr(Exception):
     def __str__(self):
         raise AttributeError("cannot render")

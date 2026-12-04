@@ -287,6 +287,14 @@ class TestBatchFailures(unittest.TestCase):
 
         self.assertFalse(fails_the_batch(in_fallback))
 
+    def test_an_out_of_memory_error_quoted_without_from_fails_the_batch(self):
+        # raise RuntimeError(f"inference failed: {oom}") inside the except.
+        oom = OutOfMemoryError(CUDA_OOM)
+        re_raised = RuntimeError(f"inference failed: {oom}")
+        re_raised.__context__ = oom
+
+        self.assertTrue(fails_the_batch(re_raised))
+
     def test_a_fatal_cuda_message_without_a_faulted_context_is_an_item_error(self):
         with mock.patch("cogito.core.utils.cuda_context_faulted", return_value=False):
             self.assertFalse(fails_the_batch(RuntimeError(CUDA_FAULT)))

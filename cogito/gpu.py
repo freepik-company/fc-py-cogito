@@ -163,7 +163,10 @@ def is_cuda_out_of_memory(
     "RuntimeError: ", case ignored.
 
     Its explicit causes are followed (raise ... from oom), so an out-of-memory error
-    re-raised as another one is found too. Its context is not: an error raised while
+    re-raised as another one is found too. Its context (an error being handled when
+    it was raised) is followed only when the error's message quotes the context's
+    whole, non-empty message and the context is not suppressed (raise ... from None),
+    as in raise RuntimeError(f"inference failed: {oom}"): an error raised while
     handling an out-of-memory error (e.g. in a fallback) was not caused by it. The
     chain is followed until an error of message_types naming a fatal CUDA error (see
     is_fatal_gpu_error), which takes precedence over an earlier out-of-memory error,
@@ -181,14 +184,33 @@ def is_cuda_out_of_memory(
         seen.add(id(link))
         if _is_torch_out_of_memory(link):
             return True
+        message = None
         if isinstance(link, message_types):
             message = _message_of(link)
             if _CUDA_OUT_OF_MEMORY_MESSAGE.search(message):
                 return True
             if _names_fatal_cuda_error(message):
                 return False
-        link = link.__cause__
+        link = _next_link(link, message)
     return False
+
+
+def _next_link(error: BaseException, message: Optional[str]) -> Optional[BaseException]:
+    """
+    The error is_cuda_out_of_memory looks at after error: its explicit cause, or
+    else its context if error's message (message, when already read) quotes it.
+    """
+    if error.__cause__ is not None:
+        return error.__cause__
+    context = error.__context__
+    if context is None or error.__suppress_context__:
+        return None
+    context_message = _message_of(context)
+    if not context_message:
+        return None
+    if message is None:
+        message = _message_of(error)
+    return context if context_message in message else None
 
 
 def _message_of(error: BaseException) -> str:
