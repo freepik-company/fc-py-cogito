@@ -8,6 +8,7 @@ from cogito.commands.batch import batch
 from cogito.commands.version import version
 from cogito.commands.train import train
 from cogito.commands.config import config
+from cogito.commands.dev import dev
 
 
 @click.group()
@@ -35,7 +36,7 @@ cli.add_command(batch)
 cli.add_command(train)
 cli.add_command(version)
 cli.add_command(config)
-
+cli.add_command(dev)
 
 def main():
     cli(obj={})
