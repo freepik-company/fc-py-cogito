@@ -19,11 +19,12 @@ jobs:
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
 
       # Install exactly what uv.lock pins, so an upstream release cannot change
-      # the environment between two runs of the same commit. --frozen (not
-      # --locked) because `cz bump` changes the project version without
-      # relocking; bump the lock on purpose, in its own PR.
+      # the environment between two runs of the same commit. --locked also
+      # fails when uv.lock no longer matches pyproject.toml; `cz bump` keeps
+      # them in sync (version_provider = "uv"). Bump the lock on purpose, in
+      # its own PR.
       - name: Install dependencies from uv.lock
-        run: uv sync --frozen --python 3.10
+        run: uv sync --locked --python 3.10
 
       - name: Run tests using Makefile target
-        run: uv run --frozen --no-sync python -m pytest
+        run: uv run --no-sync python -m pytest
