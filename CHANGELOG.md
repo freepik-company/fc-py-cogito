@@ -1,3 +1,50 @@
+## 0.5.0 (2026-12-10)
+
+### Feat
+
+- export batch size and queue wait histograms per predictor on /metrics (#259)
+- run the batcher inside workers (#256)
+- add cogito-cli batch command (#257)
+- configurable batching.max_queue_size and validated batching config (#255)
+- route requests through the batcher when batching is enabled (#252)
+- bound the batcher queue and reject with 429 when it is full (#244)
+- place predictors on whole MIG instances for full isolation (#241)
+- per-item error handling in predict_batch batches (#240)
+- reusable async batcher component (#238)
+- fall back to looping over predict when a predictor has no predict_batch (#236)
+- per-predictor GPU gauges on /metrics (#233)
+- optional predict_batch on BasePredictor with batch models from its type hints (#234)
+- select the predictor in cogito-cli predict and the SDK (#230)
+- /resources endpoint with GPU devices, per-predictor allocation and NVML usage (#229)
+- one route per predictor routed to its worker and aggregated /health-check (#227)
+- restart every worker on a GPU after a fatal fault (#224)
+- keep an in-process mode for single-predictor configs (#217)
+- fractional GPU allocator with pack/spread bin-packing (#216)
+- GPU inventory via NVML with CPU-only fallback (#213)
+- degraded-mode warning and per-predictor CUDA OOM errors (#207)
+- scaffold every config v2 predictor and generate v2 with init --config-version 2 (#201)
+- upgrade config v1 to v2 (#203)
+- validate GPU resource declarations in config v2 (#202)
+- add config v2 schema with predictors list and resources (#200)
+- detect CUDA MPS and set each worker's compute share (#199)
+- cap worker VRAM via CUDA_MPS_PINNED_DEVICE_MEM_LIMIT and a torch reinforcement (#197)
+- run setup() in the worker and aggregate readiness (#198)
+- supervise workers with restart backoff and graceful shutdown (#195)
+- gateway-worker IPC with correlation ids (#194)
+- spawn one worker process per predictor with CUDA_VISIBLE_DEVICES (#193)
+
+### Fix
+
+- **batcher**: purge cancelled entries also without max_queue_size (closes #262) (#265)
+- **batcher**: bound dead queue entries and make the 429 errors picklable (closes #250) (#260)
+- send Retry-After: 1 on every 429 response (closes #248) (#261)
+- **gpu**: follow the exception chain and anchor the CUDA OOM message match (closes #209) (#247)
+- **worker**: do not use up max_restarts while a worker stuck on the GPU is still up (closes #226) (#228)
+- kill workers from an external watchdog when the gateway dies (#206)
+- enforce server.threads for synchronous predictors (#205)
+- verify readiness file in health check endpoint (#129)
+- include traceback in error responses (closes #84) (#127)
+
 ## 0.4.0 (2025-12-01)
 
 ### Feat
