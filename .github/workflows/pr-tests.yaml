@@ -17,9 +17,12 @@ jobs:
 
       - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          version: "0.13.13"
 
       # Install exactly what uv.lock pins, so an upstream release cannot change
-      # the environment between two runs of the same commit. --locked also
+      # the environment between two runs of the same commit (uv itself is pinned
+      # above, so the resolver and the Python download cannot change either). --locked also
       # fails when uv.lock no longer matches pyproject.toml; `cz bump` keeps
       # them in sync (version_provider = "uv"). Bump the lock on purpose, in
       # its own PR.
