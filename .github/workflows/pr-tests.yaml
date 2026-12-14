@@ -5,6 +5,10 @@ on:
     # Run this workflow on pull requests for all branches.
     branches: ["*"]
 
+# The tests only read the repo.
+permissions:
+  contents: read
+
 jobs:
   test:
     name: Run Python Tests on PR
@@ -14,6 +18,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Setup uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
